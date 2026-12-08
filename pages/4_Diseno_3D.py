@@ -257,21 +257,78 @@ if archivo_csv is not None:
         st.dataframe(leer_partslist_csv(archivo_csv), use_container_width=True, hide_index=True)
 
 # ==========================================
-# 4. POSICIÓN DE AMPRACKS
+# 4. POSICIÓN DE AMPRACKS, ETAPAS Y MOVER RÁPIDO
 # ==========================================
-st.markdown("### 🎛️ 1. Posición de Ampracks (X = Fondo, Y = Ancho L/R, Z = Altura)")
+st.markdown("### 🎛️ 1. Posición de Ampracks y Cantidad de Etapas")
+
+# Detectar etapas totales del CSV si está cargado (D80, D40, D20, D12)
+etapas_csv = None
+if archivo_csv is not None:
+    archivo_csv.seek(0)
+    df_parts = leer_partslist_csv(archivo_csv)
+    mask_amps = df_parts["Part name"].astype(str).str.upper().str.match(r"^D(80|40|20|12|6)\b")
+    etapas_csv = int(df_parts.loc[mask_amps, "Cantidad"].sum())
+
 if "df_racks_ac" not in st.session_state:
     st.session_state.df_racks_ac = pd.DataFrame([
-        {"Rack": "Amprack L (Escenario)", "X": -4.0, "Y": -9.5, "Z": 0.5},
-        {"Rack": "Amprack R (Escenario)", "X": -4.0, "Y":  9.5, "Z": 0.5},
+        {"Rack": "Amprack L (Escenario)", "Etapas": 6, "X": -4.0, "Y": -9.5, "Z": 0.0},
+        {"Rack": "Amprack R (Escenario)", "Etapas": 6, "X": -4.0, "Y":  9.5, "Z": 0.0},
     ])
+if "rack_ver" not in st.session_state:
+    st.session_state.rack_ver = 0
 
-df_racks_edit = st.data_editor(
-    st.session_state.df_racks_ac,
-    num_rows="dynamic",
-    use_container_width=True,
-    key="editor_racks_ac"
-)
+col_tbl, col_joy = st.columns([2.2, 1.3])
+
+with col_tbl:
+    df_racks_edit = st.data_editor(
+        st.session_state.df_racks_ac,
+        num_rows="dynamic",
+        use_container_width=True,
+        key=f"editor_racks_ac_{st.session_state.rack_ver}",
+        column_config={
+            "Etapas": st.column_config.NumberColumn("Etapas (D80/D40)", min_value=1, max_value=30, step=1),
+            "X": st.column_config.NumberColumn("X Fondo (m)", step=0.5, format="%.1f"),
+            "Y": st.column_config.NumberColumn("Y Ancho (m)", step=0.5, format="%.1f"),
+            "Z": st.column_config.NumberColumn("Z Altura (m)", step=0.5, format="%.1f"),
+        }
+    )
+
+# Métricas de control de etapas y canales
+etapas_ubicadas = int(df_racks_edit["Etapas"].fillna(0).sum())
+canales_totales = etapas_ubicadas * 4
+
+m1, m2, m3 = st.columns(3)
+m1.metric("Etapas ubicadas", f"{etapas_ubicadas}", delta=(f"{etapas_ubicadas - etapas_csv} vs CSV" if etapas_csv is not None else None))
+m2.metric("Canales disponibles (×4)", f"{canales_totales} ch")
+m3.metric("Mangueras NL8 máx. (1/etapa)", f"{etapas_ubicadas} NL8")
+
+# Panel de movimiento rápido (Joystick)
+with col_joy:
+    st.markdown("**🕹️ Mover Rack rápido**")
+    lista_racks = df_racks_edit["Rack"].dropna().tolist()
+    if lista_racks:
+        rack_mover = st.selectbox("Rack a desplazar", lista_racks, label_visibility="collapsed")
+        paso = st.radio("Paso (m)", [0.5, 1.0, 2.0], horizontal=True, index=1)
+
+        def desplazar_rack(eje, delta):
+            df_tmp = df_racks_edit.copy()
+            df_tmp.loc[df_tmp["Rack"] == rack_mover, eje] += delta
+            st.session_state.df_racks_ac = df_tmp
+            st.session_state.rack_ver += 1
+            st.rerun()
+
+        b1, b2 = st.columns(2)
+        if b1.button(f"⬅️ Y -{paso}m (L)", use_container_width=True): desplazar_rack("Y", -paso)
+        if b2.button(f"➡️ Y +{paso}m (R)", use_container_width=True): desplazar_rack("Y", paso)
+
+        b3, b4 = st.columns(2)
+        if b3.button(f"⬆️ X +{paso}m (Boca)", use_container_width=True): desplazar_rack("X", paso)
+        if b4.button(f"⬇️ X -{paso}m (Fondo)", use_container_width=True): desplazar_rack("X", -paso)
+
+        b5, b6 = st.columns(2)
+        if b5.button(f"🔼 Z +{paso}m (Subir)", use_container_width=True): desplazar_rack("Z", paso)
+        if b6.button(f"🔽 Z -{paso}m (Bajar)", use_container_width=True): desplazar_rack("Z", -paso)
+
 racks_dict = {
     row["Rack"]: (float(row["X"]), float(row["Y"]), float(row["Z"]))
     for _, row in df_racks_edit.iterrows() if pd.notna(row["Rack"])
@@ -432,14 +489,32 @@ for capa, caras in capa_caras.items():
             hoverinfo="skip"
         ))
 
-# C) Ampracks
-fig.add_trace(go.Scatter3d(
-    x=df_racks_edit["X"], y=df_racks_edit["Y"], z=df_racks_edit["Z"],
-    mode="markers+text",
-    marker=dict(size=9, symbol="square", color="#d62728"),
-    text=df_racks_edit["Rack"], textposition="top center",
-    name="Ampracks"
-))
+# C) Ampracks en 3D con volumen proporcional al nº de etapas (3 etapas = 1 touring rack ~0.6x0.8x1.0m)
+for _, r_row in df_racks_edit.iterrows():
+    if pd.isna(r_row["Rack"]):
+        continue
+    rx, ry, rz = float(r_row["X"]), float(r_row["Y"]), float(r_row["Z"])
+    n_etapas = max(1, int(r_row.get("Etapas", 3)))
+    n_racks_fisicos = int(np.ceil(n_etapas / 3.0))  # Touring racks de 3x D80
+    dx, dy, dz = 0.8, 0.65 * n_racks_fisicos, 1.05
+
+    fig.add_trace(go.Mesh3d(
+        x=[rx-dx/2, rx+dx/2, rx+dx/2, rx-dx/2, rx-dx/2, rx+dx/2, rx+dx/2, rx-dx/2],
+        y=[ry-dy/2, ry-dy/2, ry+dy/2, ry+dy/2, ry-dy/2, ry-dy/2, ry+dy/2, ry+dy/2],
+        z=[rz, rz, rz, rz, rz+dz, rz+dz, rz+dz, rz+dz],
+        i=[7, 0, 0, 0, 4, 4, 6, 6, 4, 0, 3, 2],
+        j=[3, 4, 1, 2, 5, 6, 5, 2, 0, 1, 6, 3],
+        k=[0, 7, 2, 3, 6, 7, 1, 1, 5, 5, 7, 6],
+        color="#d62728", opacity=0.85, flatshading=True,
+        name=f"{r_row['Rack']} ({n_etapas} etapas)",
+        hovertemplate=f"<b>{r_row['Rack']}</b><br>Etapas: {n_etapas} ({n_etapas*4} ch)<br>Racks físicos: {n_racks_fisicos}<extra></extra>"
+    ))
+    fig.add_trace(go.Scatter3d(
+        x=[rx], y=[ry], z=[rz + dz + 0.3],
+        mode="text",
+        text=[f"{r_row['Rack']} ({n_etapas}x)"],
+        showlegend=False, hoverinfo="skip"
+    ))
 
 # D) Rutas de cable, Picks y Trusses
 for r in rutas_calculadas:
