@@ -368,16 +368,25 @@ fig.add_trace(go.Mesh3d(
     color="lightgray", opacity=0.3, name="Escenario", hoverinfo="name"
 ))
 
-# B) Dibujar geometría 3D real del DXF (cajas y bumpers)
+# B) Dibujar geometría 3D real del DXF (cajas y bumpers con aristas)
+modo_cajas = st.radio(
+    "Estilo de dibujo de cajas (DXF):",
+    ["Sólido + Aristas", "Solo Aristas (CAD)", "Solo Sólido"],
+    horizontal=True
+)
+
 colores_malla = {
-    "Frames": "#333333",
+    "Frames": "#222222",
     "MainArray": "#1f77b4",
     "SUB": "#ff7f0e",
     "PointSource": "#2ca02c"
 }
+
 for capa, caras in capa_caras.items():
     vx, vy, vz, ti, tj, tk = [], [], [], [], [], []
+    ex, ey, ez = [], [], []  # Coordenadas para dibujar las aristas (contorno)
     offset = 0
+
     for pts in caras:
         for p in pts:
             vx.append(p[0]); vy.append(p[1]); vz.append(p[2])
@@ -389,16 +398,39 @@ for capa, caras in capa_caras.items():
             tk.extend([offset + 2, offset + 3])
         offset += len(pts)
 
+        # Cerrar el perímetro de cada cara para las aristas
+        for p in pts + [pts[0]]:
+            ex.append(p[0]); ey.append(p[1]); ez.append(p[2])
+        ex.append(None); ey.append(None); ez.append(None)
+
     c_malla = "#7f7f7f"
     for k, col in colores_malla.items():
         if k.lower() in capa.lower():
             c_malla = col
             break
 
-    fig.add_trace(go.Mesh3d(
-        x=vx, y=vy, z=vz, i=ti, j=tj, k=tk,
-        color=c_malla, opacity=0.85, name=f"DXF: {capa}", hoverinfo="name"
-    ))
+    # 1. Malla sólida con sombreado plano por cara
+    if modo_cajas in ("Sólido + Aristas", "Solo Sólido"):
+        fig.add_trace(go.Mesh3d(
+            x=vx, y=vy, z=vz, i=ti, j=tj, k=tk,
+            color=c_malla,
+            opacity=0.9,
+            flatshading=True,
+            lighting=dict(ambient=0.55, diffuse=0.85, roughness=0.6, specular=0.2),
+            name=f"DXF: {capa}",
+            hoverinfo="name"
+        ))
+
+    # 2. Contorno de aristas de cada caja
+    if modo_cajas in ("Sólido + Aristas", "Solo Aristas (CAD)"):
+        fig.add_trace(go.Scatter3d(
+            x=ex, y=ey, z=ez,
+            mode="lines",
+            line=dict(color="#111111" if modo_cajas == "Sólido + Aristas" else c_malla, width=1.5),
+            name=f"Aristas: {capa}",
+            showlegend=(modo_cajas == "Solo Aristas (CAD)"),
+            hoverinfo="skip"
+        ))
 
 # C) Ampracks
 fig.add_trace(go.Scatter3d(
