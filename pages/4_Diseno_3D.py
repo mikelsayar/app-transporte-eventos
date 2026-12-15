@@ -8,18 +8,11 @@ import re
 from collections import defaultdict, deque
 
 st.set_page_config(page_title="Diseño Cableado 3D", page_icon="📐", layout="wide")
-st.title("📐 Diseño de Cableado 3D: Flujo Centralizado en 3D + Report")
+st.title("📐 Diseño de Cableado 3D")
 
 # ==========================================
 # 0. REGLAS TÉCNICAS DE CAJAS Y CABLES (d&b)
 # ==========================================
-CANALES_POR_CAJA = {
-    "KSL / GSL / XSL (2 ch)": 2,
-    "SL-SUB (2 ch)": 2,
-    "V-SUB / J-SUB / B22 (1 ch)": 1,
-    "V / Y / T / M4 (1 ch)": 1,
-}
-
 CAPACIDAD_CABLE = {
     "LK25 (12 ch)": 12,
     "NLT8 (4 ch)": 4,
@@ -37,15 +30,28 @@ COLOR_CABLE = {
 DESEMBARCO_PLOMO = "A plomo (Sin Pick)"
 
 
+def canales_por_modelo(part_name):
+    """Devuelve (canales_por_caja, tipo_grupo) o (None, None) si es herraje/etapa."""
+    p = str(part_name).upper().strip()
+    ignorar = ["FRAME", "HOIST", "CHAIN", "AIMING", "ADAPTER", "CABLE", "CASE", "COVER",
+               "D80", "D40", "D20", "D12", "D6", "DS10", "RACK", "BUMPER", "RIGGING"]
+    if any(k in p for k in ignorar):
+        return None, None
+    if any(k in p for k in ["SL-SUB", "GSL-SUB", "KSL-SUB", "XSL-SUB"]):
+        return 2, "sub"
+    if re.search(r"\b(KSL|GSL|XSL)\d*", p):
+        return 2, "array"
+    if any(k in p for k in ["V-SUB", "J-SUB", "B22", "B6", "B4", "Y-SUB"]):
+        return 1, "sub"
+    if re.search(r"\b(V7P|V10P|V8|V12|Y7P|Y10P|Y8|Y12|T10|M4|M2|M6|E8|E12|AL60|AL90|A1|A2|J8|J12)\b", p):
+        return 1, "point"
+    return None, None
+
+
 # ==========================================
-# 1. PARSER DXF (MULTI-ARRAY POR VÉRTICES) + CSV
+# 1. PARSER DXF (MULTI-ARRAY POR VÉRTICES)
 # ==========================================
 def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
-    """
-    1) Une caras que comparten vértices (~2 cm) para reconstruir cada bloque/caja.
-    2) Une bloques cuya distancia mínima vértice-a-vértice sea <= umbral_m (12 cm).
-    Mantiene unido cada array (cajas a 3-5 mm) y separa Main, Outfill y Delays aunque cuelguen cerca.
-    """
     if not caras:
         return []
 
@@ -56,8 +62,7 @@ def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
             vert_a_caras[clave].append(idx)
 
     visitado = [False] * len(caras)
-    bloques_caras = []
-    bloques_pts = []
+    bloques_caras, bloques_pts = [], []
 
     for i in range(len(caras)):
         if visitado[i]:
@@ -92,7 +97,6 @@ def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
             grupo.extend(bloques_caras[u])
             pts_u = bloques_pts[u]
             min_u, max_u = pts_u.min(axis=0), pts_u.max(axis=0)
-
             for v in range(n_b):
                 if vis_b[v]:
                     continue
@@ -100,13 +104,11 @@ def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
                 min_v, max_v = pts_v.min(axis=0), pts_v.max(axis=0)
                 if np.any(min_u > max_v + umbral_m) or np.any(min_v > max_u + umbral_m):
                     continue
-                dist_min = np.linalg.norm(pts_u[:, None, :] - pts_v[None, :, :], axis=2).min()
-                if dist_min <= umbral_m:
+                if np.linalg.norm(pts_u[:, None, :] - pts_v[None, :, :], axis=2).min() <= umbral_m:
                     vis_b[v] = True
                     cola.append(v)
         clusters.append(grupo)
 
-    clusters.sort(key=len, reverse=True)
     return clusters
 
 
@@ -116,8 +118,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
     for i in range(len(lineas) - 2):
         if lineas[i] == "$INSUNITS":
             try:
-                u = int(lineas[i + 2])
-                escala = {4: 0.001, 5: 0.01, 6: 1.0}.get(u, 0.001)
+                escala = {4: 0.001, 5: 0.01, 6: 1.0}.get(int(lineas[i + 2]), 0.001)
             except ValueError:
                 pass
             break
@@ -125,9 +126,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
     in_entities = False
     i = 0
     capa_caras = defaultdict(list)
-    entidad_actual = None
-    capa_actual = "0"
-    coords = {}
+    entidad_actual, capa_actual, coords = None, "0", {}
 
     def guardar_cara():
         if entidad_actual == "3DFACE":
@@ -154,9 +153,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                 break
             if code == "0":
                 guardar_cara()
-                entidad_actual = val
-                capa_actual = "0"
-                coords = {}
+                entidad_actual, capa_actual, coords = val, "0", {}
             elif code == "8":
                 capa_actual = val
             elif code in ("10", "20", "30", "11", "21", "31", "12", "22", "32", "13", "23", "33"):
@@ -167,12 +164,8 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
         i += 2
 
     colores_capa = {
-        "Frames": "#333333",
-        "MainArray": "#1f77b4",
-        "SUB": "#ff7f0e",
-        "PointSource": "#2ca02c",
-        "Outfill": "#9467bd",
-        "Delay": "#17becf"
+        "Frames": "#333333", "MainArray": "#1f77b4", "SUB": "#ff7f0e",
+        "PointSource": "#2ca02c", "Outfill": "#9467bd", "Delay": "#17becf"
     }
     paleta_extra = ["#1f77b4", "#9467bd", "#17becf", "#e377c2", "#bcbd22"]
 
@@ -182,8 +175,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                 return c
         return "#e377c2"
 
-    mallas_json = []
-    sistemas = []
+    mallas_json, sistemas = [], []
 
     for capa, caras in sorted(capa_caras.items()):
         todos_capa = np.array([p for cara in caras for p in cara])
@@ -197,16 +189,13 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
             clusters = [(capa, caras)]
         elif es_volado_capa:
             grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.12)
-            if len(grupos) == 1:
-                clusters = [(capa, grupos[0])]
-            else:
-                # Ordenar de más centrado (Main) a más abierto (Outfill) usando |Y|
-                grupos.sort(key=lambda g: abs(np.mean([p[1] for f in g for p in f])))
-                clusters = [(f"{capa} #{idx_g + 1}", g) for idx_g, g in enumerate(grupos)]
+            # Ordenar de más centrado (Main) a más abierto (Outfill) por |Y|
+            grupos.sort(key=lambda g: abs(np.mean([p[1] for f in g for p in f])))
+            clusters = [(capa, grupos[0])] if len(grupos) == 1 else [(f"{capa} #{k+1}", g) for k, g in enumerate(grupos)]
         else:
             if separar_suelo:
                 grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.15)
-                clusters = [(f"{capa} #{idx_g + 1}", g) for idx_g, g in enumerate(grupos)]
+                clusters = [(f"{capa} #{k+1}", g) for k, g in enumerate(grupos)]
             else:
                 caras_l = [c for c in caras if np.mean([p[1] for p in c]) < 0]
                 caras_r = [c for c in caras if np.mean([p[1] for p in c]) >= 0]
@@ -234,11 +223,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                 for k in range(len(pts)):
                     edge_verts.extend(pts[k] + pts[(k + 1) % len(pts)])
 
-            mallas_json.append({
-                "name": nombre_sys, "color": color,
-                "triangles": tri_verts, "edges": edge_verts
-            })
-
+            mallas_json.append({"name": nombre_sys, "color": color, "triangles": tri_verts, "edges": edge_verts})
             if es_frame:
                 continue
 
@@ -250,38 +235,28 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
             else:
                 ox, oy, oz = float(pts_c[:, 0].min()), float(pts_c[:, 1].mean()), float(pts_c[:, 2].mean())
 
+            tipo_dxf = "array" if es_volado else ("sub" if "sub" in capa.lower() else "point")
             sistemas.append({
                 "name": nombre_sys,
                 "origin": [round(ox, 2), round(oy, 2), round(oz, 2)],
                 "color": color,
                 "flown": es_volado,
-                "n_faces": len(grupo_caras)
+                "tipo": tipo_dxf,
+                "side": "L" if oy < 0 else "R",
+                "abs_y": abs(oy),
             })
 
     return mallas_json, sistemas
 
 
-def clasificar_modelo_caja(part_name):
-    p = str(part_name).upper().strip()
-    if any(k in p for k in ["FRAME", "HOIST", "CHAIN", "AIMING", "ADAPTER", "CABLE", "CASE", "COVER", "D80", "D40", "D20", "D12", "DS10", "RACK", "BUMPER"]):
-        return None
-    if re.search(r"\b(KSL|GSL|XSL)\d*", p) and "SUB" not in p:
-        return "KSL / GSL / XSL (2 ch)"
-    if "SL-SUB" in p or "GSL-SUB" in p or "KSL-SUB" in p or "XSL-SUB" in p:
-        return "SL-SUB (2 ch)"
-    if any(k in p for k in ["V-SUB", "J-SUB", "B22", "B6", "B4", "Y-SUB"]):
-        return "V-SUB / J-SUB / B22 (1 ch)"
-    if re.search(r"\b(V7P|V10P|V8|V12|Y7P|Y10P|Y8|Y12|T10|M4|M2|M6|E8|E12|AL60|AL90|A1|A2)\b", p):
-        return "V / Y / T / M4 (1 ch)"
-    return None
-
-
-def leer_partslist_csv(archivo):
+# ==========================================
+# 2. PARSER CSV + AUTO-NOMBRADO Y TOURING RACKS
+# ==========================================
+def leer_csv_arraycalc(archivo):
     archivo.seek(0)
     df = pd.read_csv(archivo, sep=";")
     df["Total_num"] = pd.to_numeric(df["Total"], errors="coerce")
-    origen_actual = ""
-    origenes = []
+    origen_actual, origenes = "", []
     for _, row in df.iterrows():
         if pd.notna(row["Origin"]) and str(row["Origin"]).strip() != "--":
             origen_actual = str(row["Origin"]).strip()
@@ -290,194 +265,228 @@ def leer_partslist_csv(archivo):
     limpio = df[df["Total_num"].notna()][["Bloque", "d&b Part no.", "Part name", "Total_num"]].copy()
     limpio.rename(columns={"Total_num": "Cantidad"}, inplace=True)
     limpio["Cantidad"] = limpio["Cantidad"].astype(int)
-    limpio["Categoria"] = limpio["Part name"].apply(clasificar_modelo_caja)
-    return limpio
 
+    # Extraer etapas reales (D80, D40, D20, D12, D6)
+    mask_amps = limpio["Part name"].astype(str).str.upper().str.match(r"^D(80|40|20|12|6)\b")
+    amps_df = limpio[mask_amps]
+    etapas_detalle = amps_df.groupby("Part name")["Cantidad"].sum().to_dict()
+    total_etapas = int(amps_df["Cantidad"].sum())
 
-def resumir_cajas_csv(df_parts):
-    """Agrupa las cajas reales del CSV por categoría y por bloque (PA, Outfill, Subs...)."""
-    solo_cajas = df_parts[df_parts["Categoria"].notna()].copy()
-    por_cat = solo_cajas.groupby("Categoria")["Cantidad"].sum().to_dict()
-    por_bloque = solo_cajas.groupby(["Bloque", "Categoria"])["Cantidad"].sum().reset_index()
-    return por_cat, por_bloque
-
-
-def generar_tiradas_iniciales(sistemas_base, nombres_racks, df_parts=None):
-    """
-    Genera el Patch inicial cruzando DXF + CSV (si está cargado) y partiendo
-    SIEMPRE 'A plomo (Sin Pick)' para que el usuario monte los Picks en el 3D.
-    """
-    filas = []
-    r_l1 = nombres_racks[0]
-    r_l2 = nombres_racks[1] if len(nombres_racks) > 1 else r_l1
-    r_r1 = nombres_racks[2] if len(nombres_racks) > 2 else r_l1
-    r_r2 = nombres_racks[3] if len(nombres_racks) > 3 else r_r1
-
-    csv_volados = []
-    csv_subs = []
-    csv_point = []
-    if df_parts is not None:
-        _, por_bloque = resumir_cajas_csv(df_parts)
-        for _, b in por_bloque.iterrows():
-            blq = str(b["Bloque"]).lower()
-            cat = b["Categoria"]
-            cant = int(b["Cantidad"])
-            if "sub" in cat.lower():
-                csv_subs.append((b["Bloque"], cat, cant))
-            elif "ksl" in cat.lower() or any(w in blq for w in ["pa", "main", "outfill", "delay", "array"]):
-                csv_volados.append((b["Bloque"], cat, cant))
-            else:
-                csv_point.append((b["Bloque"], cat, cant))
-
-    subs_dxf = [s for s in sistemas_base if not s["flown"] and "sub" in s["name"].lower()]
-    total_subs_csv = sum(c for _, _, c in csv_subs) if csv_subs else 8
-    cat_sub_def = csv_subs[0][1] if csv_subs else "SL-SUB (2 ch)"
-
-    main_csv_total = csv_volados[0][2] if csv_volados else 18
-    main_csv_cat = csv_volados[0][1] if csv_volados else "KSL / GSL / XSL (2 ch)"
-    out_csv_total = csv_volados[1][2] if len(csv_volados) > 1 else 12
-    out_csv_cat = csv_volados[1][1] if len(csv_volados) > 1 else main_csv_cat
-
-    for s in sistemas_base:
-        nom = s["name"]
-        es_izq = s["origin"][1] <= 0
-
-        if s["flown"]:
-            rk_main = r_l1 if es_izq else r_r1
-            rk_aux = r_l2 if es_izq else r_r2
-            es_secundario = ("#2" in nom or "#3" in nom or "outfill" in nom.lower())
-            cajas_lado = max(1, (out_csv_total if es_secundario else main_csv_total) // 2)
-            cat_caja = out_csv_cat if es_secundario else main_csv_cat
-            ch_caja = CANALES_POR_CAJA[cat_caja]
-
-            if ch_caja == 2 and cajas_lado > 6:
-                filas.append({
-                    "Sistema": nom, "Touring": rk_main, "Caja": cat_caja,
-                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": DESEMBARCO_PLOMO
-                })
-                filas.append({
-                    "Sistema": nom, "Touring": rk_aux, "Caja": cat_caja,
-                    "Modo": "1 caja/vía (AP)", "Cajas": cajas_lado - 6, "Cable": "NLT8 (4 ch)", "Desembarco": DESEMBARCO_PLOMO
-                })
-            else:
-                cable_sug = "LK25 (12 ch)" if (cajas_lado * ch_caja) > 4 else "NLT8 (4 ch)"
-                filas.append({
-                    "Sistema": nom, "Touring": rk_aux if es_secundario else rk_main, "Caja": cat_caja,
-                    "Modo": "1 caja/vía (AP)", "Cajas": cajas_lado, "Cable": cable_sug, "Desembarco": DESEMBARCO_PLOMO
-                })
-
-        elif "sub" in nom.lower():
-            rk_sub = r_l2 if es_izq else r_r2
-            n_grupos_sub = max(1, len(subs_dxf))
-            cajas_sub = max(1, total_subs_csv // n_grupos_sub)
-            filas.append({
-                "Sistema": nom, "Touring": rk_sub, "Caja": cat_sub_def,
-                "Modo": "1 caja/vía (AP)", "Cajas": cajas_sub, "Cable": "NLT8 + BO 2xNLT4 (4 ch)", "Desembarco": DESEMBARCO_PLOMO
-            })
+    # Agrupar bloques de altavoces del CSV
+    bloques = []
+    for bloque_nom, grp in limpio.groupby("Bloque", sort=False):
+        if bloque_nom.lower() == "devices":
+            continue
+        es_volado_csv = grp["Part name"].astype(str).str.upper().str.contains("FLYING FRAME|HOIST").any()
+        cajas_bloque = []
+        for _, r in grp.iterrows():
+            ch, tipo = canales_por_modelo(r["Part name"])
+            if ch is not None:
+                cajas_bloque.append({"modelo": r["Part name"], "cantidad": int(r["Cantidad"]), "ch": ch, "tipo": tipo})
+        if not cajas_bloque:
+            continue
+        if es_volado_csv or any(c["tipo"] == "array" for c in cajas_bloque):
+            tipo_blq = "array"
+        elif any(c["tipo"] == "sub" for c in cajas_bloque):
+            tipo_blq = "sub"
         else:
-            rk_gen = r_l2 if es_izq else r_r2
-            cajas_pt = csv_point[0][2] if csv_point else 2
-            filas.append({
-                "Sistema": nom, "Touring": rk_gen, "Caja": "V / Y / T / M4 (1 ch)",
-                "Modo": "1 caja/vía (AP)", "Cajas": min(4, max(1, cajas_pt)), "Cable": "NLT4 (2 ch)", "Desembarco": DESEMBARCO_PLOMO
-            })
+            tipo_blq = "point"
+        bloques.append({"bloque": bloque_nom, "tipo": tipo_blq, "cajas": cajas_bloque})
 
+    return {"etapas_total": total_etapas, "etapas_detalle": etapas_detalle, "bloques": bloques}
+
+
+def generar_touring_desde_csv(total_etapas):
+    """Autogenera Touring Racks (3 etapas máx/rack) repartidos simétricamente en L y R."""
+    if not total_etapas or total_etapas <= 0:
+        total_etapas = 12
+    et_l = math.ceil(total_etapas / 2)
+    et_r = total_etapas - et_l
+
+    filas = []
+    for lado, et_lado, y_base, paso_y in [("L", et_l, -9.5, -0.9), ("R", et_r, 9.5, 0.9)]:
+        rest = et_lado
+        idx = 1
+        while rest > 0:
+            n = min(3, rest)
+            filas.append({
+                "Touring": f"Touring {lado}{idx}",
+                "Etapas": n,
+                "X": -4.0,
+                "Y": round(y_base + (idx - 1) * paso_y, 1),
+                "Z": 0.0
+            })
+            rest -= n
+            idx += 1
     return pd.DataFrame(filas)
 
 
+def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
+    """
+    1) Bautiza los clusters del DXF con los nombres reales del CSV (Main L, Outfill L, Frontfill L, SUB array L...).
+    2) Decide automáticamente si el diseño cabe en AP o requiere Link x2 según las etapas reales del CSV.
+    3) Reparte cada tirada en los Touring Racks de su lado sin sobrecargarlos.
+    """
+    sistemas = [dict(s) for s in sistemas_dxf]
+    racks_l = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if str(r["Touring"]).strip().endswith(("L1", "L2", "L3", "L4", "L5", "L6")) or float(r["Y"]) < 0]
+    racks_r = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if not (str(r["Touring"]).strip().endswith(("L1", "L2", "L3", "L4", "L5", "L6")) or float(r["Y"]) < 0)]
+    if not racks_l:
+        racks_l = [{"name": racks_df.iloc[0]["Touring"], "libres": int(racks_df.iloc[0]["Etapas"]) * 4}]
+    if not racks_r:
+        racks_r = [{"name": racks_df.iloc[-1]["Touring"], "libres": int(racks_df.iloc[-1]["Etapas"]) * 4}]
+
+    def asignar_rack(lado, ch_necesarios):
+        pool = racks_l if lado == "L" else racks_r
+        for rk in pool:
+            if rk["libres"] >= ch_necesarios:
+                rk["libres"] -= ch_necesarios
+                return rk["name"]
+        mejor = max(pool, key=lambda x: x["libres"])
+        mejor["libres"] -= ch_necesarios
+        return mejor["name"]
+
+    if csv_info is None or not csv_info["bloques"]:
+        filas = []
+        for s in sistemas:
+            ch_c = 2 if s["tipo"] in ("array", "sub") else 1
+            cajas = 6 if s["tipo"] == "array" else (4 if s["tipo"] == "sub" else 2)
+            cable = "LK25 (12 ch)" if s["tipo"] == "array" else ("NLT8 + BO 2xNLT4 (4 ch)" if s["tipo"] == "sub" else "NLT4 (2 ch)")
+            ch_req = cajas * ch_c
+            filas.append({
+                "Sistema": s["name"], "Material": f"{cajas}× cajas", "Cajas": cajas, "ch_caja": ch_c,
+                "Modo": "AP (1 caja/vía)", "Touring": asignar_rack(s["side"], ch_req), "Cable": cable
+            })
+        return sistemas, pd.DataFrame(filas)
+
+    ch_tot_ap = sum(c["cantidad"] * c["ch"] for b in csv_info["bloques"] for c in b["cajas"])
+    cap_csv = csv_info["etapas_total"] * 4 if csv_info["etapas_total"] > 0 else 999
+    modo_auto = "AP (1 caja/vía)" if ch_tot_ap <= cap_csv else "Link x2"
+
+    bloques_por_tipo = defaultdict(list)
+    for b in csv_info["bloques"]:
+        bloques_por_tipo[b["tipo"]].append(b)
+
+    filas = []
+    for tipo in ("array", "sub", "point"):
+        blqs = bloques_por_tipo.get(tipo, [])
+        for lado in ("L", "R"):
+            dxf_lado = sorted([s for s in sistemas if s["tipo"] == tipo and s["side"] == lado], key=lambda x: x["abs_y"])
+            if not dxf_lado:
+                continue
+
+            for idx_b, b in enumerate(blqs):
+                sys_target = dxf_lado[min(idx_b, len(dxf_lado) - 1)]
+                if idx_b < len(dxf_lado):
+                    sys_target["name"] = f"{b['bloque']} {lado}"
+                nom_sistema = sys_target["name"]
+
+                grupos_submodelo = defaultdict(lambda: {"modelos": [], "cant": 0, "ch": 2, "es_sub": False})
+                for c in b["cajas"]:
+                    clave = ("sub" if c["tipo"] == "sub" else "main", c["ch"])
+                    g = grupos_submodelo[clave]
+                    g["modelos"].append(c["modelo"])
+                    g["cant"] += c["cantidad"]
+                    g["ch"] = c["ch"]
+                    g["es_sub"] = (c["tipo"] == "sub")
+
+                for (_, ch_c), g in grupos_submodelo.items():
+                    n_cajas_lado = math.ceil(g["cant"] / 2) if lado == "L" else (g["cant"] // 2)
+                    if n_cajas_lado <= 0:
+                        continue
+                    etiqueta_mod = "/".join(dict.fromkeys(g["modelos"]))
+                    ch_req = math.ceil(n_cajas_lado / 2) * ch_c if modo_auto == "Link x2" else n_cajas_lado * ch_c
+
+                    if tipo == "array" and not g["es_sub"]:
+                        cable_sug = "LK25 (12 ch)" if ch_req > 4 else "NLT8 (4 ch)"
+                    elif g["es_sub"]:
+                        cable_sug = "NLT8 (4 ch)" if tipo == "array" else "NLT8 + BO 2xNLT4 (4 ch)"
+                    else:
+                        cable_sug = "NLT4 (2 ch)" if ch_req <= 2 else "NLT8 + BO 2xNLT4 (4 ch)"
+
+                    filas.append({
+                        "Sistema": nom_sistema,
+                        "Material": f"{n_cajas_lado}× {etiqueta_mod}",
+                        "Cajas": n_cajas_lado,
+                        "ch_caja": ch_c,
+                        "Modo": modo_auto,
+                        "Touring": asignar_rack(lado, ch_req),
+                        "Cable": cable_sug
+                    })
+
+    return sistemas, pd.DataFrame(filas)
+
+
 # ==========================================
-# 2. BARRA LATERAL: ARCHIVOS Y ESCENARIO
+# 3. BARRA LATERAL: ARCHIVOS Y ESCENARIO
 # ==========================================
 with st.sidebar:
     st.header("📂 1. Archivos ArrayCalc")
-    archivo_dxf = st.file_uploader("Subir geometría (.dxf)", type=["dxf"])
-    archivo_csv = st.file_uploader("Subir PartsList (.csv)", type=["csv"])
-    separar_suelo = st.checkbox("Separar cada caja de suelo individualmente", value=False)
+    archivo_dxf = st.file_uploader("Geometría (.dxf)", type=["dxf"])
+    archivo_csv = st.file_uploader("PartsList / PartsDetailed (.csv)", type=["csv"])
+    separar_suelo = st.checkbox("Separar cada caja de suelo", value=False)
 
     st.markdown("---")
-    st.header("🎭 2. Escenario (Referencia)")
+    st.header("🎭 2. Escenario")
     c1, c2, c3 = st.columns(3)
     esc_ancho_y = c1.number_input("Ancho Y", value=16.0, step=1.0)
     esc_fondo_x = c2.number_input("Fondo X", value=10.0, step=1.0)
     esc_alto_z = c3.number_input("Alto Z", value=1.2, step=0.2)
 
     st.markdown("---")
-    st.header("🔌 3. Márgenes de Cableado")
-    margen_coca = st.number_input("Margen peinado / coca (m)", value=4.0, step=0.5)
-    seno_pick = st.number_input("Comba/Seno Cable Pick (m)", value=1.5, step=0.5)
+    st.header("🔌 3. Márgenes de Cable")
+    margen_coca = st.number_input("Coca / peinado (m)", value=4.0, step=0.5)
+    seno_pick = st.number_input("Comba Cable Pick (m)", value=1.5, step=0.5)
 
 csv_name = archivo_csv.name if archivo_csv is not None else "NOCSV"
-dxf_id = f"{archivo_dxf.name}_{csv_name}_{separar_suelo}" if archivo_dxf is not None else f"EJEMPLO_{csv_name}"
+dxf_name = archivo_dxf.name if archivo_dxf is not None else "EJEMPLO"
+combo_id = f"{dxf_name}__{csv_name}__{separar_suelo}"
 
 if archivo_dxf is not None:
-    texto_dxf = archivo_dxf.getvalue().decode("utf-8", errors="replace")
-    mallas_dxf, sistemas_base = parsear_dxf_arraycalc(texto_dxf, separar_suelo=separar_suelo)
-    st.sidebar.success(f"DXF cargado: {len(sistemas_base)} sistemas detectados.")
+    mallas_dxf, sistemas_raw = parsear_dxf_arraycalc(archivo_dxf.getvalue().decode("utf-8", errors="replace"), separar_suelo=separar_suelo)
 else:
     mallas_dxf = []
-    sistemas_base = [
-        {"name": "MainArray L", "origin": [2.0, -7.0, 10.8], "color": "#1f77b4", "flown": True},
-        {"name": "Outfill L",   "origin": [1.0, -9.0, 10.0], "color": "#9467bd", "flown": True},
-        {"name": "MainArray R", "origin": [2.0,  7.0, 10.8], "color": "#1f77b4", "flown": True},
-        {"name": "Outfill R",   "origin": [1.0,  9.0, 10.0], "color": "#9467bd", "flown": True},
-        {"name": "SUBArray L",  "origin": [-1.0, -8.0, 0.9], "color": "#ff7f0e", "flown": False},
-        {"name": "SUBArray R",  "origin": [-1.0,  8.0, 0.9], "color": "#ff7f0e", "flown": False},
+    sistemas_raw = [
+        {"name": "Main L", "origin": [2.0, -7.0, 10.8], "color": "#1f77b4", "flown": True, "tipo": "array", "side": "L", "abs_y": 7.0},
+        {"name": "Outfill L", "origin": [1.0, -9.0, 10.0], "color": "#9467bd", "flown": True, "tipo": "array", "side": "L", "abs_y": 9.0},
+        {"name": "Main R", "origin": [2.0, 7.0, 10.8], "color": "#1f77b4", "flown": True, "tipo": "array", "side": "R", "abs_y": 7.0},
+        {"name": "Outfill R", "origin": [1.0, 9.0, 10.0], "color": "#9467bd", "flown": True, "tipo": "array", "side": "R", "abs_y": 9.0},
+        {"name": "SUB array L", "origin": [-1.0, -8.0, 0.9], "color": "#ff7f0e", "flown": False, "tipo": "sub", "side": "L", "abs_y": 8.0},
+        {"name": "SUB array R", "origin": [-1.0, 8.0, 0.9], "color": "#ff7f0e", "flown": False, "tipo": "sub", "side": "R", "abs_y": 8.0},
     ]
 
+csv_info = leer_csv_arraycalc(archivo_csv) if archivo_csv is not None else None
+
+if st.session_state.get("combo_id") != combo_id:
+    etapas_ini = csv_info["etapas_total"] if csv_info else 12
+    st.session_state.df_touring_v2 = generar_touring_desde_csv(etapas_ini)
+    sistemas_nombrados, df_tir_ini = cruzar_dxf_y_csv(sistemas_raw, csv_info, st.session_state.df_touring_v2)
+    st.session_state.sistemas_v2 = sistemas_nombrados
+    st.session_state.df_tiradas_v2 = df_tir_ini
+    st.session_state.combo_id = combo_id
+
+sistemas_base = st.session_state.sistemas_v2
 sistemas_dict = {s["name"]: s for s in sistemas_base}
 nombres_sistemas = list(sistemas_dict.keys())
 
-df_parts = None
-etapas_csv = None
-cajas_csv_por_cat = {}
-if archivo_csv is not None:
-    df_parts = leer_partslist_csv(archivo_csv)
-    mask_amps = df_parts["Part name"].astype(str).str.upper().str.match(r"^D(80|40|20|12|6)\b")
-    etapas_csv = int(df_parts.loc[mask_amps, "Cantidad"].sum())
-    cajas_csv_por_cat, _ = resumir_cajas_csv(df_parts)
-    with st.expander("📦 Material detectado en PartsList CSV", expanded=False):
-        st.dataframe(df_parts[["Bloque", "d&b Part no.", "Part name", "Cantidad"]], use_container_width=True, hide_index=True)
-
 # ==========================================
-# 3. CONFIGURACIÓN BASE (TOURING RACKS Y PATCH)
+# 4. CABECERA LIMPIA (1 LÍNEA) + PANEL COMPACTO
 # ==========================================
-with st.expander("🎛️ 1. Touring Racks y Patch de Tiradas (base para el 3D)", expanded=True):
-    col_rk_ed, col_pk_ed = st.columns([1.4, 0.9])
+if csv_info is not None:
+    et_txt = " + ".join(f"{v}× {k}" for k, v in csv_info["etapas_detalle"].items())
+    st.info(f"📦 **CSV cargado:** {et_txt} → **{csv_info['etapas_total']} etapas ({csv_info['etapas_total']*4} ch)** · Touring Racks y nombres de sistemas generados automáticamente.")
 
-    with col_rk_ed:
-        st.caption("**Touring Racks** (luego puedes arrastrarlos libremente en el 3D):")
-        if "df_touring" not in st.session_state:
-            st.session_state.df_touring = pd.DataFrame([
-                {"Touring": "Touring L1", "Etapas": 3, "X": -4.0, "Y": -9.5,  "Z": 0.0},
-                {"Touring": "Touring L2", "Etapas": 3, "X": -4.0, "Y": -10.5, "Z": 0.0},
-                {"Touring": "Touring R1", "Etapas": 3, "X": -4.0, "Y":  9.5,  "Z": 0.0},
-                {"Touring": "Touring R2", "Etapas": 3, "X": -4.0, "Y":  10.5, "Z": 0.0},
-            ])
+with st.expander("🎛️ Ajustar Touring Racks, Modo (AP / Link ×2) y Cables", expanded=False):
+    c_rk, c_pt = st.columns([0.9, 1.8])
+    with c_rk:
+        st.caption("**Touring Racks** (autogenerados desde el CSV):")
         df_touring_edit = st.data_editor(
-            st.session_state.df_touring,
+            st.session_state.df_touring_v2,
             num_rows="dynamic",
             use_container_width=True,
-            key="editor_touring",
+            key=f"ed_rk_{combo_id}",
             column_config={
-                "Touring": st.column_config.TextColumn("Nombre Touring"),
+                "Touring": st.column_config.TextColumn("Touring"),
                 "Etapas": st.column_config.NumberColumn("Etapas", min_value=1, max_value=12, step=1),
-                "X": st.column_config.NumberColumn("X", step=0.5),
-                "Y": st.column_config.NumberColumn("Y", step=0.5),
-                "Z": st.column_config.NumberColumn("Z", step=0.5),
-            }
-        )
-
-    with col_pk_ed:
-        st.caption("**Motores Pick iniciales (opcional):** Por defecto todo nace **a plomo** y los creas clicando en el cable dentro del 3D.")
-        if "df_picks_manual" not in st.session_state:
-            st.session_state.df_picks_manual = pd.DataFrame(columns=["Motor Pick", "X", "Y", "Z"])
-        df_picks_edit = st.data_editor(
-            st.session_state.df_picks_manual,
-            num_rows="dynamic",
-            use_container_width=True,
-            key="editor_picks_manual",
-            column_config={
-                "Motor Pick": st.column_config.TextColumn("Nombre Motor"),
                 "X": st.column_config.NumberColumn("X", step=0.5),
                 "Y": st.column_config.NumberColumn("Y", step=0.5),
                 "Z": st.column_config.NumberColumn("Z", step=0.5),
@@ -494,76 +503,56 @@ with st.expander("🎛️ 1. Touring Racks y Patch de Tiradas (base para el 3D)"
                 "channels": et * 4,
                 "pos": [float(r["X"]), float(r["Y"]), float(r["Z"])]
             })
-
-    picks_list = []
-    for _, p in df_picks_edit.iterrows():
-        if pd.notna(p.get("Motor Pick")) and str(p["Motor Pick"]).strip():
-            picks_list.append({
-                "name": str(p["Motor Pick"]).strip(),
-                "pos": [
-                    float(p["X"]) if pd.notna(p["X"]) else 0.0,
-                    float(p["Y"]) if pd.notna(p["Y"]) else 0.0,
-                    float(p["Z"]) if pd.notna(p["Z"]) else 10.0,
-                ]
-            })
-
     nombres_racks = [r["name"] for r in racks_list] if racks_list else ["Touring L1"]
-    opciones_desembarco = [DESEMBARCO_PLOMO] + [p["name"] for p in picks_list]
 
-    st.markdown("**🔌 Patch de Tiradas** (nace todo a plomo; el desembarco lo gestionas clicando en cada cable en el 3D):")
-    if "df_tiradas" not in st.session_state or st.session_state.get("last_dxf_id") != dxf_id:
-        st.session_state.df_tiradas = generar_tiradas_iniciales(sistemas_base, nombres_racks, df_parts=df_parts)
-        st.session_state.last_dxf_id = dxf_id
+    with c_pt:
+        st.caption("**Patch de Tiradas** (elige AP o Link ×2, qué Touring alimenta cada sistema y el tipo de cable):")
+        df_tiradas_edit = st.data_editor(
+            st.session_state.df_tiradas_v2,
+            num_rows="dynamic",
+            use_container_width=True,
+            key=f"ed_tir_{combo_id}",
+            column_config={
+                "Sistema": st.column_config.SelectboxColumn("Sistema", options=nombres_sistemas, required=True),
+                "Material": st.column_config.TextColumn("Material"),
+                "Cajas": st.column_config.NumberColumn("Cajas", min_value=1, max_value=48, step=1),
+                "ch_caja": st.column_config.NumberColumn("ch/caja", min_value=1, max_value=2, step=1),
+                "Modo": st.column_config.SelectboxColumn("Modo", options=["Link x2", "AP (1 caja/vía)"], required=True),
+                "Touring": st.column_config.SelectboxColumn("Touring", options=nombres_racks, required=True),
+                "Cable": st.column_config.SelectboxColumn("Cable", options=list(CAPACIDAD_CABLE.keys()), required=True),
+            }
+        )
 
-    df_tiradas_edit = st.data_editor(
-        st.session_state.df_tiradas,
-        num_rows="dynamic",
-        use_container_width=True,
-        key=f"editor_tiradas_{dxf_id}",
-        column_config={
-            "Sistema": st.column_config.SelectboxColumn("Sistema (DXF)", options=nombres_sistemas, required=True),
-            "Touring": st.column_config.SelectboxColumn("Touring Rack", options=nombres_racks, required=True),
-            "Caja": st.column_config.SelectboxColumn("Modelo / Canales", options=list(CANALES_POR_CAJA.keys()), required=True),
-            "Modo": st.column_config.SelectboxColumn("Modo / Linkeo", options=["1 caja/vía (AP)", "Link x2 (2 cajas/vía)"], required=True),
-            "Cajas": st.column_config.NumberColumn("Nº Cajas", min_value=1, max_value=48, step=1, required=True),
-            "Cable": st.column_config.SelectboxColumn("Tipo de Cable", options=list(CAPACIDAD_CABLE.keys()), required=True),
-            "Desembarco": st.column_config.SelectboxColumn("Desembarco inicial", options=opciones_desembarco, required=True),
-        }
-    )
-
-canales_usados_por_rack = defaultdict(int)
-cajas_patch_por_cat = defaultdict(int)
+canales_por_rack = defaultdict(int)
 tiradas_3d = []
 
 for idx, row in df_tiradas_edit.iterrows():
     sis = row.get("Sistema")
     rk = row.get("Touring")
-    caja = row.get("Caja")
-    modo = row.get("Modo")
     cajas = row.get("Cajas")
+    ch_c = row.get("ch_caja")
+    modo = row.get("Modo")
     cable = row.get("Cable")
-    desembarco = row.get("Desembarco") or DESEMBARCO_PLOMO
+    mat = row.get("Material") or ""
 
-    if not sis or sis not in sistemas_dict or not rk or pd.isna(cajas) or not caja or not cable:
+    if not sis or sis not in sistemas_dict or not rk or pd.isna(cajas) or pd.isna(ch_c) or not cable:
         continue
 
     cajas = int(cajas)
-    ch_por_caja = CANALES_POR_CAJA[caja]
-    canales_req = math.ceil(cajas / 2) * ch_por_caja if modo == "Link x2 (2 cajas/vía)" else cajas * ch_por_caja
-    cap_cable = CAPACIDAD_CABLE[cable]
-    num_mangueras = math.ceil(canales_req / cap_cable)
+    ch_c = int(ch_c)
+    canales_req = math.ceil(cajas / 2) * ch_c if modo == "Link x2" else cajas * ch_c
+    num_mangueras = math.ceil(canales_req / CAPACIDAD_CABLE[cable])
     breakouts = num_mangueras if "BO" in cable else 0
-
-    canales_usados_por_rack[rk] += canales_req
-    cajas_patch_por_cat[caja] += cajas
+    canales_por_rack[rk] += canales_req
 
     tiradas_3d.append({
         "id": int(idx),
         "system": sis,
         "rack": rk,
-        "desembarco": desembarco,
+        "desembarco": DESEMBARCO_PLOMO,
         "cajas": cajas,
-        "modelo": caja.split(" (")[0],
+        "modelo": str(mat),
+        "modo": str(modo),
         "channels": canales_req,
         "cableType": cable,
         "cableCount": num_mangueras,
@@ -571,40 +560,25 @@ for idx, row in df_tiradas_edit.iterrows():
         "color": COLOR_CABLE.get(cable, "#ffffff"),
     })
 
-# Indicadores rápidos de ocupación + cruce con CSV
-c_occ, c_val = st.columns([1.2, 1.0])
-with c_occ:
-    filas_occ = []
-    for rk in racks_list:
-        usados = canales_usados_por_rack.get(rk["name"], 0)
-        libres = rk["channels"] - usados
-        filas_occ.append({
-            "Touring": rk["name"], "Etapas": rk["amps"],
-            "Usados": f"{usados}/{rk['channels']} ch",
-            "Estado": "✅ OK" if libres >= 0 else f"⚠️ -{abs(libres)} ch"
-        })
-        rk["usedChannels"] = usados
-    st.dataframe(pd.DataFrame(filas_occ), use_container_width=True, hide_index=True)
+sobrecargas = []
+total_usados = 0
+total_cap = 0
+for rk in racks_list:
+    us = canales_por_rack.get(rk["name"], 0)
+    rk["usedChannels"] = us
+    total_usados += us
+    total_cap += rk["channels"]
+    if us > rk["channels"]:
+        sobrecargas.append(f"{rk['name']} ({us}/{rk['channels']} ch)")
 
-with c_val:
-    if df_parts is not None:
-        filas_val = []
-        todas_cats = sorted(set(list(cajas_csv_por_cat.keys()) + list(cajas_patch_por_cat.keys())))
-        for cat in todas_cats:
-            en_csv = cajas_csv_por_cat.get(cat, 0)
-            en_patch = cajas_patch_por_cat.get(cat, 0)
-            diff = en_patch - en_csv
-            est = "✅ Cuadra" if diff == 0 else (f"⚠️ Faltan {abs(diff)}" if diff < 0 else f"ℹ️ +{diff}")
-            filas_val.append({"Tipo Caja": cat.split(" (")[0], "CSV": en_csv, "Patch": en_patch, "Control": est})
-        st.dataframe(pd.DataFrame(filas_val), use_container_width=True, hide_index=True)
-    else:
-        st.info("💡 Sube el **PartsList CSV** de ArrayCalc en la barra lateral para validar automáticamente el nº de cajas y etapas.")
+if sobrecargas:
+    st.warning(f"⚠️ **Canales excedidos en:** {', '.join(sobrecargas)} — abre el desplegable superior para repartir en otro Touring o pasar a Link ×2.")
+else:
+    st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks. Todo listo en el 3D.")
 
 # ==========================================
-# 4. VISOR 3D CENTRALIZADO (CLIC EN CABLE -> PICKS + REPORT CSV)
+# 5. VISOR 3D CENTRALIZADO (CLIC EN CABLE -> PICKS + REPORT CSV)
 # ==========================================
-st.markdown("### 🌐 2. Visor 3D Interactivo (Clic en un cable para crear o unir Cable Picks · Arrastra Racks y Picks)")
-
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
     "margenCoca": margen_coca,
@@ -612,7 +586,7 @@ payload = {
     "plomoLabel": DESEMBARCO_PLOMO,
     "meshes": mallas_dxf,
     "racks": racks_list,
-    "picks": picks_list,
+    "picks": [],
     "systems": sistemas_base,
     "runs": tiradas_3d
 }
@@ -636,7 +610,7 @@ html_threejs = f"""
   #hud-help {{ top: 12px; left: 12px; max-width: 390px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
   #hud-selected {{ bottom: 12px; left: 12px; width: 320px; display: none; line-height: 1.5; }}
-  #hud-table {{ bottom: 12px; right: 12px; max-width: 600px; max-height: 270px; overflow-y: auto; }}
+  #hud-table {{ bottom: 12px; right: 12px; max-width: 620px; max-height: 270px; overflow-y: auto; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
     border-radius: 5px; padding: 5px 9px; cursor: pointer; font-size: 11px; font-weight: 600;
@@ -671,7 +645,7 @@ html_threejs = f"""
 <div id="container">
   <div id="hud-help" class="hud">
     <b>Trabajo en 3D:</b><br>
-    • <b>Clic en un cable</b> → crear un <span style="color:#f1c40f;">Motor Pick</span>, unirlo a uno existente o volver a plomo.<br>
+    • <b>Clic en un cable</b> (o en la tabla) → crear <span style="color:#f1c40f;">Motor Pick</span>, unir a uno existente o volver a plomo.<br>
     • <b>Clic en un <span style="color:#ff5c5c;">Touring</span> o <span style="color:#f1c40f;">Pick</span></b> → arrastrar con las flechas.<br>
     • <b>Leyenda:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
@@ -691,10 +665,10 @@ html_threejs = f"""
   <div id="hud-selected" class="hud"></div>
 
   <div id="hud-table" class="hud">
-    <b>📏 Lista de Tiradas en vivo (incl. coca {margen_coca} m)</b>
+    <b>📏 Tiradas en vivo (incl. coca {margen_coca} m)</b>
     <table>
       <thead>
-        <tr><th>Sistema</th><th>Desembarco</th><th>Touring</th><th>Cable</th><th>Real</th><th>Carga</th></tr>
+        <tr><th>Sistema</th><th>Material</th><th>Desembarco</th><th>Touring</th><th>Real</th><th>Carga</th></tr>
       </thead>
       <tbody id="cable-tbody"></tbody>
     </table>
@@ -813,11 +787,6 @@ function createPickMesh(name, posThree) {{
   return pickGroup;
 }}
 
-DATA.picks.forEach((pk) => {{
-  createPickMesh(pk.name, acToThree(pk.pos));
-  pickCounter++;
-}});
-
 // --- 5. ORÍGENES DE SISTEMAS ---
 const sysOrigins = {{}};
 DATA.systems.forEach((sys) => {{
@@ -907,11 +876,11 @@ function updateCablesAndTable() {{
     tr.onclick = () => {{ selectCableEntry(entry); }};
     tr.innerHTML = `
       <td><span style="color:${{entry.baseColor}}">●</span> ${{run.system}}</td>
+      <td>${{run.modelo}}</td>
       <td>${{desShort}}</td>
       <td>${{run.rack}}</td>
-      <td>${{cableShort}}</td>
       <td>${{dist.toFixed(1)}}m</td>
-      <td><span class="badge">${{run.cableCount}}× ${{tiro}}${{boTxt}}</span></td>
+      <td><span class="badge">${{run.cableCount}}× ${{cableShort}} ${{tiro}}${{boTxt}}</span></td>
     `;
     tbody.appendChild(tr);
   }});
@@ -925,7 +894,6 @@ function selectCableEntry(entry) {{
   updateCablesAndTable();
 }}
 
-// --- ACCIONES DESDE EL HUD DE CABLE / PICK ---
 window.crearNuevoPickParaSeleccion = () => {{
   if (!selectedRunEntry) return;
   const sysName = selectedRunEntry.run.system;
@@ -975,11 +943,9 @@ window.eliminarPickSeleccionado = () => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'pick') return;
   const pName = obj.userData.name;
-
   runEntries.forEach(e => {{
     if (e.run.desembarco === pName) e.run.desembarco = DATA.plomoLabel;
   }});
-
   transform.detach();
   scene.remove(obj);
   const idx = draggableMeshes.indexOf(obj.userData.hitMesh);
@@ -1001,15 +967,14 @@ function updateSelectedHUD() {{
         <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
       `;
     }} else if (obj.userData.type === 'pick') {{
-      const conectados = runEntries.filter(e => e.run.desembarco === obj.userData.name).map(e => e.run.system);
-      const unicos = [...new Set(conectados)].join(', ') || 'Ninguno';
+      const conectados = [...new Set(runEntries.filter(e => e.run.desembarco === obj.userData.name).map(e => e.run.system))].join(', ') || 'Ninguno';
       box.style.display = 'block';
       box.innerHTML = `
         <b>⛓️ Motor: ${{obj.userData.name}}</b><br>
-        <span style="color:#9fb3c8;">Sistemas colgados:</span> ${{unicos}}<br>
+        <span style="color:#9fb3c8;">Sistemas:</span> ${{conectados}}<br>
         <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
         <div class="btn-row">
-          <button class="danger" onclick="eliminarPickSeleccionado()">🗑️ Eliminar Pick (volver a plomo)</button>
+          <button class="danger" onclick="eliminarPickSeleccionado()">🗑️ Eliminar Pick</button>
         </div>
       `;
     }}
@@ -1022,21 +987,16 @@ function updateSelectedHUD() {{
     let selHtml = '';
     if (picksDisponibles.length > 0) {{
       const opts = picksDisponibles.map(p => `<option value="${{p}}" ${{r.desembarco === p ? 'selected' : ''}}>${{p}}</option>`).join('');
-      selHtml = `
-        <select onchange="asignarPickExistente(this.value)">
-          <option value="">— Unir a un Motor Pick existente —</option>
-          ${{opts}}
-        </select>
-      `;
+      selHtml = `<select onchange="asignarPickExistente(this.value)"><option value="">— Unir a Motor Pick existente —</option>${{opts}}</select>`;
     }}
 
     box.style.display = 'block';
     box.innerHTML = `
-      <b>🔌 Cable seleccionado: ${{r.system}}</b><br>
-      <span style="color:#9fb3c8;">Tirada:</span> ${{r.cableCount}}× ${{r.cableType.split(' (')[0]}} (${{r.rack}})<br>
-      <span style="color:#9fb3c8;">Desembarco actual:</span> <b>${{r.desembarco}}</b><br>
+      <b>🔌 ${{r.system}}</b> (${{r.modelo}} · ${{r.modo}})<br>
+      <span style="color:#9fb3c8;">Tirada:</span> ${{r.cableCount}}× ${{r.cableType.split(' (')[0]}} → ${{r.rack}}<br>
+      <span style="color:#9fb3c8;">Desembarco:</span> <b>${{r.desembarco}}</b><br>
       <label style="font-size:11px; color:#cbd5e1; display:block; margin-top:4px;">
-        <input type="checkbox" id="chk-solo-tirada"> Aplicar solo a esta tirada (si no, a todo el array)
+        <input type="checkbox" id="chk-solo-tirada"> Aplicar solo a esta tirada
       </label>
       <div class="btn-row">
         <button class="primary" onclick="crearNuevoPickParaSeleccion()">+ Nuevo Motor Pick</button>
@@ -1050,11 +1010,10 @@ function updateSelectedHUD() {{
   box.style.display = 'none';
 }}
 
-// --- EXPORTAR REPORT CSV CONSOLIDADO DESDE EL 3D ---
 window.exportReportCSV = () => {{
   const lines = [];
   lines.push('=== DETALLE DE TIRADAS ===');
-  lines.push('Sistema;Desembarco;Touring Rack;Modelo;Cajas;Canales;Tipo Cable;Cantidad;Longitud Real (m);Total con Coca (m);Tiro Estandar;Breakouts 2xNLT4');
+  lines.push('Sistema;Material;Modo;Desembarco;Touring Rack;Canales;Tipo Cable;Cantidad;Real (m);Con Coca (m);Tiro Estandar;Breakouts 2xNLT4');
 
   const resumenCarga = {{}};
   let totalBO = 0;
@@ -1063,7 +1022,7 @@ window.exportReportCSV = () => {{
     const r = e.run;
     const cableShort = r.cableType.split(' (')[0];
     lines.push([
-      r.system, r.desembarco, r.rack, r.modelo, r.cajas, r.channels,
+      r.system, r.modelo, r.modo, r.desembarco, r.rack, r.channels,
       cableShort, r.cableCount, e.lastDist.toFixed(1), e.lastTotal.toFixed(1),
       e.lastTiro, r.breakouts
     ].join(';'));
@@ -1074,11 +1033,9 @@ window.exportReportCSV = () => {{
   }});
 
   lines.push('');
-  lines.push('=== RESUMEN DE CARGA (LISTA DE MATERIAL) ===');
+  lines.push('=== RESUMEN DE CARGA ===');
   lines.push('Material;Cantidad');
-  Object.keys(resumenCarga).sort().forEach(k => {{
-    lines.push(`${{k}};${{resumenCarga[k]}}`);
-  }});
+  Object.keys(resumenCarga).sort().forEach(k => lines.push(`${{k}};${{resumenCarga[k]}}`));
   if (totalBO > 0) lines.push(`Breakout NLT8 a 2xNLT4;${{totalBO}}`);
   const nPicks = Object.keys(pickObjects).length;
   if (nPicks > 0) lines.push(`Motores Cable Pick;${{nPicks}}`);
@@ -1124,7 +1081,6 @@ renderer.domElement.addEventListener('pointerup', (e) => {{
   mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(mouse, camera);
 
-  // 1) Prioridad: Racks o Motores Pick
   const hitsObj = raycaster.intersectObjects(draggableMeshes, false);
   if (hitsObj.length > 0) {{
     selectedRunEntry = null;
@@ -1133,14 +1089,12 @@ renderer.domElement.addEventListener('pointerup', (e) => {{
     return;
   }}
 
-  // 2) Comprobar clic en un cable
   const hitsCable = raycaster.intersectObjects(cableLines, false);
   if (hitsCable.length > 0) {{
     selectCableEntry(hitsCable[0].object.userData.runEntry);
     return;
   }}
 
-  // 3) Clic en el vacío -> deseleccionar
   if (!transform.dragging) {{
     transform.detach();
     selectedRunEntry = null;
@@ -1149,11 +1103,7 @@ renderer.domElement.addEventListener('pointerup', (e) => {{
 }});
 
 window.addEventListener('keydown', (e) => {{
-  if (e.key === 'Escape') {{
-    transform.detach();
-    selectedRunEntry = null;
-    updateCablesAndTable();
-  }}
+  if (e.key === 'Escape') {{ transform.detach(); selectedRunEntry = null; updateCablesAndTable(); }}
 }});
 
 window.setView = (mode) => {{
