@@ -38,42 +38,81 @@ DESEMBARCO_PLOMO = "A plomo (Sin Pick)"
 # ==========================================
 # 1. PARSER DXF CON DETECCIÓN MULTI-ARRAY 3D
 # ==========================================
-def agrupar_caras_3d(caras, umbral_m=1.1):
-    """Separa caras 3DFACE en clusters independientes según proximidad 3D (BFS puro NumPy)."""
-    n = len(caras)
-    if n == 0:
+def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
+    """
+    1) Une caras que comparten vértices (~2 cm) para reconstruir cada bloque/caja.
+    2) Une bloques cuya distancia mínima vértice-a-vértice sea <= umbral_m (12 cm).
+    Mantiene unido cada array (cajas a 3-5 mm) y separa Main, Outfill y Delays aunque cuelguen cerca.
+    """
+    if not caras:
         return []
-    centroides = np.array([np.mean(c, axis=0) for c in caras])
-    visitado = np.zeros(n, dtype=bool)
-    clusters = []
 
-    for i in range(n):
+    # Paso 1: componentes conectados por vértices compartidos (redondeo a 2 cm)
+    vert_a_caras = defaultdict(list)
+    for idx, pts in enumerate(caras):
+        for p in pts:
+            clave = (round(p[0] * 50), round(p[1] * 50), round(p[2] * 50))
+            vert_a_caras[clave].append(idx)
+
+    visitado = [False] * len(caras)
+    bloques_caras = []
+    bloques_pts = []
+
+    for i in range(len(caras)):
         if visitado[i]:
             continue
         cola = deque([i])
         visitado[i] = True
+        comp = []
+        while cola:
+            u = cola.popleft()
+            comp.append(caras[u])
+            for p in caras[u]:
+                clave = (round(p[0] * 50), round(p[1] * 50), round(p[2] * 50))
+                for v in vert_a_caras[clave]:
+                    if not visitado[v]:
+                        visitado[v] = True
+                        cola.append(v)
+        bloques_caras.append(comp)
+        bloques_pts.append(np.unique(np.array([p for f in comp for p in f]), axis=0))
+
+    # Paso 2: fusionar bloques cuya distancia mínima real entre vértices <= umbral_m
+    n_b = len(bloques_caras)
+    vis_b = [False] * n_b
+    clusters = []
+
+    for i in range(n_b):
+        if vis_b[i]:
+            continue
+        cola = deque([i])
+        vis_b[i] = True
         grupo = []
         while cola:
             u = cola.popleft()
-            grupo.append(caras[u])
-            dists = np.linalg.norm(centroides - centroides[u], axis=1)
-            vecinos = np.where((~visitado) & (dists <= umbral_m))[0]
-            for v in vecinos:
-                visitado[v] = True
-                cola.append(int(v))
+            grupo.extend(bloques_caras[u])
+            pts_u = bloques_pts[u]
+            min_u, max_u = pts_u.min(axis=0), pts_u.max(axis=0)
+
+            for v in range(n_b):
+                if vis_b[v]:
+                    continue
+                pts_v = bloques_pts[v]
+                min_v, max_v = pts_v.min(axis=0), pts_v.max(axis=0)
+                # Filtro rápido por bounding box antes de calcular distancias
+                if np.any(min_u > max_v + umbral_m) or np.any(min_v > max_u + umbral_m):
+                    continue
+                dist_min = np.linalg.norm(pts_u[:, None, :] - pts_v[None, :, :], axis=2).min()
+                if dist_min <= umbral_m:
+                    vis_b[v] = True
+                    cola.append(v)
         clusters.append(grupo)
 
-    # Ordenar clusters de mayor a menor nº de caras (Main suele ir primero, Outfill después)
+    # Ordenar de mayor a menor nº de caras (Main #1, Outfill #2...)
     clusters.sort(key=len, reverse=True)
     return clusters
 
 
-def parsear_dxf_arraycalc(contenido_texto):
-    """
-    Lee un DXF ASCII de ArrayCalc (3DFACE) en metros y separa automáticamente
-    múltiples arrays aunque vengan en la misma capa (ej. Main + Outfill).
-    Convención ArrayCalc: X = Fondo/Público, Y = Ancho (-L / +R), Z = Altura.
-    """
+def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
     lineas = [l.strip() for l in contenido_texto.splitlines()]
     escala = 0.001
     for i in range(len(lineas) - 2):
@@ -155,25 +194,38 @@ def parsear_dxf_arraycalc(contenido_texto):
 
         es_frame = "frame" in capa.lower()
         es_volado_capa = bool(todos_capa[:, 2].max() > 2.5)
-        umbral = 1.1 if es_volado_capa else 2.5
 
-        clusters = [caras] if es_frame else agrupar_caras_3d(caras, umbral_m=umbral)
+        if es_frame:
+            clusters = [(capa, caras)]
+        elif es_volado_capa:
+            # Volados: separar por distancia exacta entre vértices (12 cm)
+            grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.12)
+            if len(grupos) == 1:
+                clusters = [(capa, grupos[0])]
+            else:
+                clusters = [(f"{capa} #{idx_g + 1}", g) for idx_g, g in enumerate(grupos)]
+        else:
+            # Suelo (Subs / PointSource): agrupar por L y R salvo que el usuario pida separar cada caja
+            if separar_suelo:
+                grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.15)
+                clusters = [(f"{capa} #{idx_g + 1}", g) for idx_g, g in enumerate(grupos)]
+            else:
+                caras_l = [c for c in caras if np.mean([p[1] for p in c]) < 0]
+                caras_r = [c for c in caras if np.mean([p[1] for p in c]) >= 0]
+                clusters = []
+                if caras_l and caras_r:
+                    clusters.append((f"{capa} L", caras_l))
+                    clusters.append((f"{capa} R", caras_r))
+                elif caras_l:
+                    clusters.append((capa, caras_l))
+                elif caras_r:
+                    clusters.append((capa, caras_r))
 
-        for idx_c, grupo_caras in enumerate(clusters):
+        for idx_c, (nombre_sys, grupo_caras) in enumerate(clusters):
             pts_c = np.array([p for cara in grupo_caras for p in cara])
             es_volado = bool(pts_c[:, 2].max() > 2.5)
+            color = color_de(capa) if (not es_volado or idx_c == 0) else paleta_extra[idx_c % len(paleta_extra)]
 
-            # Nombre claro si la capa contiene varios arrays (ej. Main + Outfill)
-            if len(clusters) == 1:
-                nombre_sys = capa
-                color = color_de(capa)
-            else:
-                lado = "L" if pts_c[:, 1].mean() < -0.5 else ("R" if pts_c[:, 1].mean() > 0.5 else "C")
-                sufijo = f"#{idx_c + 1}" if f"_{lado}" in capa or capa.endswith(f" {lado}") else f"{lado} #{idx_c + 1}"
-                nombre_sys = f"{capa} {sufijo}"
-                color = color_de(capa) if idx_c == 0 else paleta_extra[idx_c % len(paleta_extra)]
-
-            # Empaquetar malla para Three.js
             tri_verts, edge_verts = [], []
             for pts in grupo_caras:
                 if len(pts) == 3:
@@ -192,18 +244,13 @@ def parsear_dxf_arraycalc(contenido_texto):
             if es_frame:
                 continue
 
-            # Punto de salida del mazo: parte trasera superior del propio cluster
             if es_volado:
                 z_max = float(pts_c[:, 2].max())
                 z_corte = z_max - max(0.4, (z_max - float(pts_c[:, 2].min())) * 0.25)
                 top_pts = pts_c[pts_c[:, 2] >= z_corte]
-                ox = float(top_pts[:, 0].min())
-                oy = float(top_pts[:, 1].mean())
-                oz = z_max
+                ox, oy, oz = float(top_pts[:, 0].min()), float(top_pts[:, 1].mean()), z_max
             else:
-                ox = float(pts_c[:, 0].min())
-                oy = float(pts_c[:, 1].mean())
-                oz = float(pts_c[:, 2].mean())
+                ox, oy, oz = float(pts_c[:, 0].min()), float(pts_c[:, 1].mean()), float(pts_c[:, 2].mean())
 
             sistemas.append({
                 "name": nombre_sys,
@@ -214,101 +261,6 @@ def parsear_dxf_arraycalc(contenido_texto):
 
     return mallas_json, sistemas
 
-
-def leer_partslist_csv(archivo):
-    df = pd.read_csv(archivo, sep=";")
-    df["Total_num"] = pd.to_numeric(df["Total"], errors="coerce")
-    origen_actual = ""
-    origenes = []
-    for _, row in df.iterrows():
-        if pd.notna(row["Origin"]) and str(row["Origin"]).strip() != "--":
-            origen_actual = str(row["Origin"]).strip()
-        origenes.append(origen_actual)
-    df["Bloque"] = origenes
-    limpio = df[df["Total_num"].notna()][["Bloque", "d&b Part no.", "Part name", "Total_num"]].copy()
-    limpio.rename(columns={"Total_num": "Cantidad"}, inplace=True)
-    limpio["Cantidad"] = limpio["Cantidad"].astype(int)
-    return limpio
-
-
-def generar_picks_iniciales(sistemas_base):
-    """Crea por defecto 1 Cable Pick en L y 1 en R situados detrás de los arrays volados."""
-    volados_l = [s["origin"] for s in sistemas_base if s["flown"] and s["origin"][1] <= 0]
-    volados_r = [s["origin"] for s in sistemas_base if s["flown"] and s["origin"][1] > 0]
-    filas = []
-
-    if volados_l:
-        arr = np.array(volados_l)
-        filas.append({
-            "Motor Pick": "Pick L",
-            "X": round(float(arr[:, 0].min()) - 2.0, 1),
-            "Y": round(float(arr[:, 1].mean()), 1),
-            "Z": round(max(1.0, float(arr[:, 2].max()) - 0.5), 1)
-        })
-    if volados_r:
-        arr = np.array(volados_r)
-        filas.append({
-            "Motor Pick": "Pick R",
-            "X": round(float(arr[:, 0].min()) - 2.0, 1),
-            "Y": round(float(arr[:, 1].mean()), 1),
-            "Z": round(max(1.0, float(arr[:, 2].max()) - 0.5), 1)
-        })
-    if not filas:
-        filas = [
-            {"Motor Pick": "Pick L", "X": 0.0, "Y": -7.5, "Z": 10.0},
-            {"Motor Pick": "Pick R", "X": 0.0, "Y":  7.5, "Z": 10.0},
-        ]
-    return pd.DataFrame(filas)
-
-
-def generar_tiradas_iniciales(sistemas_base, nombres_racks, nombres_picks):
-    filas = []
-    r_l1 = nombres_racks[0]
-    r_l2 = nombres_racks[1] if len(nombres_racks) > 1 else r_l1
-    r_r1 = nombres_racks[2] if len(nombres_racks) > 2 else r_l1
-    r_r2 = nombres_racks[3] if len(nombres_racks) > 3 else r_r1
-
-    pick_l = next((p for p in nombres_picks if p.endswith("L")), nombres_picks[0] if nombres_picks else DESEMBARCO_PLOMO)
-    pick_r = next((p for p in nombres_picks if p.endswith("R")), nombres_picks[-1] if nombres_picks else DESEMBARCO_PLOMO)
-
-    for s in sistemas_base:
-        nom = s["name"]
-        es_izq = s["origin"][1] <= 0
-        des_def = (pick_l if es_izq else pick_r) if s["flown"] else DESEMBARCO_PLOMO
-
-        if s["flown"]:
-            rk_main = r_l1 if es_izq else r_r1
-            rk_aux = r_l2 if es_izq else r_r2
-            # Si es el array principal (#1 o único), sugerimos LK25 + NLT8; si es secundario (Outfill #2), 1× LK25
-            if "#2" in nom or "#3" in nom or "outfill" in nom.lower():
-                filas.append({
-                    "Sistema": nom, "Touring": rk_aux, "Caja": "KSL / GSL / XSL (2 ch)",
-                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": des_def
-                })
-            else:
-                filas.append({
-                    "Sistema": nom, "Touring": rk_main, "Caja": "KSL / GSL / XSL (2 ch)",
-                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": des_def
-                })
-                filas.append({
-                    "Sistema": nom, "Touring": rk_aux, "Caja": "KSL / GSL / XSL (2 ch)",
-                    "Modo": "1 caja/vía (AP)", "Cajas": 3, "Cable": "NLT8 (4 ch)", "Desembarco": des_def
-                })
-        elif "sub" in nom.lower():
-            rk_sub = r_l2 if es_izq else r_r2
-            filas.append({
-                "Sistema": nom, "Touring": rk_sub, "Caja": "SL-SUB (2 ch)",
-                "Modo": "1 caja/vía (AP)", "Cajas": 4, "Cable": "NLT8 + BO 2xNLT4 (4 ch)", "Desembarco": DESEMBARCO_PLOMO
-            })
-        else:
-            rk_gen = r_l2 if es_izq else r_r2
-            filas.append({
-                "Sistema": nom, "Touring": rk_gen, "Caja": "V / Y / T / M4 (1 ch)",
-                "Modo": "1 caja/vía (AP)", "Cajas": 2, "Cable": "NLT4 (2 ch)", "Desembarco": DESEMBARCO_PLOMO
-            })
-    return pd.DataFrame(filas)
-
-
 # ==========================================
 # 2. BARRA LATERAL: ARCHIVOS Y ESCENARIO
 # ==========================================
@@ -316,6 +268,7 @@ with st.sidebar:
     st.header("📂 1. Archivos ArrayCalc")
     archivo_dxf = st.file_uploader("Subir geometría (.dxf)", type=["dxf"])
     archivo_csv = st.file_uploader("Subir PartsList (.csv)", type=["csv"])
+    separar_suelo = st.checkbox("Separar cada caja de suelo individualmente", value=False)  # <-- AÑADE ESTA LÍNEA
 
     st.markdown("---")
     st.header("🎭 2. Escenario (Referencia)")
@@ -329,10 +282,10 @@ with st.sidebar:
     margen_coca = st.number_input("Margen peinado / coca (m)", value=4.0, step=0.5)
     seno_pick = st.number_input("Comba/Seno Cable Pick (m)", value=1.5, step=0.5)
 
-dxf_id = archivo_dxf.name if archivo_dxf is not None else "EJEMPLO"
+dxf_id = f"{archivo_dxf.name}_{separar_suelo}" if archivo_dxf is not None else "EJEMPLO"
 if archivo_dxf is not None:
     texto_dxf = archivo_dxf.getvalue().decode("utf-8", errors="replace")
-    mallas_dxf, sistemas_base = parsear_dxf_arraycalc(texto_dxf)
+    mallas_dxf, sistemas_base = parsear_dxf_arraycalc(texto_dxf, separar_suelo=separar_suelo)  # <-- CAMBIO AQUÍ
     st.sidebar.success(f"DXF cargado: {len(sistemas_base)} sistemas independientes detectados.")
 else:
     mallas_dxf = []
