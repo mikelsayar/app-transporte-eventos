@@ -350,7 +350,7 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
     """
     1) Bautiza los clusters del DXF con los nombres reales del CSV (Main, Outfill, Delay, Frontfill, SUB array).
     2) Respeta estrictamente los modelos NO linkables (GSL, SL-SUB, KSL-SUB -> 1 caja/vía Fijo).
-    3) Para modelos linkables (KSL, XSL, V...), decide AP vs Link x2 descontando primero los canales fijos.
+    3) Para modelos linkables (KSL, XSL, XSL-SUB, V...), decide AP vs Link x2 descontando primero los canales fijos.
     """
     sistemas = [dict(s) for s in sistemas_dxf]
     racks_l = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if float(r["Y"]) < 0]
@@ -384,7 +384,6 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
             })
         return sistemas, pd.DataFrame(filas)
 
-    # Descontar canales fijos (no linkables) para estimar si los linkables caben en AP o requieren Link x2
     ch_fijos = sum(c["cantidad"] * c["ch"] for b in csv_info["bloques"] for c in b["cajas"] if not c["linkable"])
     ch_linkables_ap = sum(c["cantidad"] * c["ch"] for b in csv_info["bloques"] for c in b["cajas"] if c["linkable"])
     cap_csv = csv_info["etapas_total"] * 4 if csv_info["etapas_total"] > 0 else 999
@@ -411,7 +410,6 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
                     sys_target["name"] = f"{b['bloque']} {lado}"
                 nom_sistema = sys_target["name"]
 
-                # Separar dentro del mismo bloque por (es_sub, ch, linkable)
                 grupos_submodelo = defaultdict(lambda: {"modelos": [], "cant": 0, "ch": 2, "es_sub": False, "linkable": True})
                 for c in b["cajas"]:
                     clave = ("sub" if c["tipo"] == "sub" else "main", c["ch"], c["linkable"])
@@ -504,7 +502,7 @@ else:
 
     if csv_info is not None:
         et_txt = " + ".join(f"{v}× {k}" for k, v in csv_info["etapas_detalle"].items())
-        st.info(f"📦 **CSV:** {et_txt} → **{csv_info['etapas_total']} etapas ({csv_info['etapas_total']*4} ch)** · GSL, SL-SUB y KSL-SUB fijados a 1 caja/vía (nunca linkados).")
+        st.info(f"📦 **CSV:** {et_txt} → **{csv_info['etapas_total']} etapas ({csv_info['etapas_total']*4} ch)** · GSL, SL-SUB y KSL-SUB fijados a 1 caja/vía (XSL-SUB, KSL y XSL sí linkables).")
 
     with st.expander("🎛️ Ajustar Touring Racks, Modo (AP / Link ×2) y Cables", expanded=False):
         c_rk, c_pt = st.columns([0.9, 1.8])
@@ -537,7 +535,7 @@ else:
         nombres_racks = [r["name"] for r in racks_list] if racks_list else ["Touring L1"]
 
         with c_pt:
-            st.caption("**Patch de Tiradas** (KSL/XSL pueden ir en AP o Link ×2; GSL, SL-SUB y KSL-SUB siempre van a 1 caja/vía):")
+            st.caption("**Patch de Tiradas** (KSL, XSL y XSL-SUB pueden ir en AP o Link ×2; GSL, SL-SUB y KSL-SUB siempre van a 1 caja/vía):")
             df_tiradas_edit = st.data_editor(
                 st.session_state.df_tiradas_v3,
                 num_rows="dynamic",
@@ -572,7 +570,7 @@ else:
         cajas = int(cajas)
         ch_c = int(ch_c)
 
-        # Regla estricta: GSL, SL-SUB y KSL-SUB nunca van linkados aunque se seleccione Link x2
+        # Regla estricta: GSL, SL-SUB y KSL-SUB nunca van linkados; XSL-SUB sí puede ir linkado
         if es_material_no_linkable(mat):
             modo_real = "1 caja/vía (Fijo)"
             canales_req = cajas * ch_c
@@ -615,7 +613,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (LIMPIO AL ARRANCAR)
+# 5. VISOR 3D CENTRALIZADO (TABLA PLEGABLE)
 # ==========================================
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -649,7 +647,7 @@ html_threejs = f"""
   #hud-help {{ top: 12px; left: 12px; max-width: 390px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
   #hud-selected {{ bottom: 12px; left: 12px; width: 320px; display: none; line-height: 1.5; }}
-  #hud-table {{ bottom: 12px; right: 12px; max-width: 630px; max-height: 270px; overflow-y: auto; }}
+  #hud-table {{ bottom: 12px; right: 12px; max-width: 630px; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
     border-radius: 5px; padding: 5px 9px; cursor: pointer; font-size: 11px; font-weight: 600;
@@ -704,13 +702,18 @@ html_threejs = f"""
   <div id="hud-selected" class="hud"></div>
 
   <div id="hud-table" class="hud" style="display: none;">
-    <b>📏 Tiradas en vivo (incl. coca {margen_coca} m)</b>
-    <table>
-      <thead>
-        <tr><th>Sistema</th><th>Material</th><th>Desembarco</th><th>Touring</th><th>Real</th><th>Carga</th></tr>
-      </thead>
-      <tbody id="cable-tbody"></tbody>
-    </table>
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:14px; cursor:pointer;" onclick="toggleTabla()">
+      <b>📏 Tiradas en vivo (incl. coca {margen_coca} m)</b>
+      <button id="btn-toggle-tabla" type="button">➕</button>
+    </div>
+    <div id="hud-table-body" style="display:none; max-height: 230px; overflow-y: auto; margin-top: 6px;">
+      <table>
+        <thead>
+          <tr><th>Sistema</th><th>Material</th><th>Desembarco</th><th>Touring</th><th>Real</th><th>Carga</th></tr>
+        </thead>
+        <tbody id="cable-tbody"></tbody>
+      </table>
+    </div>
   </div>
 </div>
 
@@ -1165,6 +1168,13 @@ let solidVisible = true;
 window.toggleWireframe = () => {{
   solidVisible = !solidVisible;
   dxfSolidMeshes.forEach(m => m.visible = solidVisible);
+}};
+
+let tablaAbierta = false;
+window.toggleTabla = () => {{
+  tablaAbierta = !tablaAbierta;
+  document.getElementById('hud-table-body').style.display = tablaAbierta ? 'block' : 'none';
+  document.getElementById('btn-toggle-tabla').textContent = tablaAbierta ? '➖' : '➕';
 }};
 
 window.addEventListener('resize', () => {{
