@@ -4,10 +4,11 @@ import pandas as pd
 import numpy as np
 import math
 import json
+import re
 from collections import defaultdict, deque
 
 st.set_page_config(page_title="Diseño Cableado 3D", page_icon="📐", layout="wide")
-st.title("📐 Diseño de Cableado 3D: Multi-Array, Touring Racks y Cable Picks")
+st.title("📐 Diseño de Cableado 3D: Flujo Centralizado en 3D + Report")
 
 # ==========================================
 # 0. REGLAS TÉCNICAS DE CAJAS Y CABLES (d&b)
@@ -37,7 +38,7 @@ DESEMBARCO_PLOMO = "A plomo (Sin Pick)"
 
 
 # ==========================================
-# 1. PARSER DXF CON DETECCIÓN MULTI-ARRAY 3D
+# 1. PARSER DXF (MULTI-ARRAY POR VÉRTICES) + CSV
 # ==========================================
 def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
     """
@@ -199,6 +200,8 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
             if len(grupos) == 1:
                 clusters = [(capa, grupos[0])]
             else:
+                # Ordenar de más centrado (Main) a más abierto (Outfill) usando |Y|
+                grupos.sort(key=lambda g: abs(np.mean([p[1] for f in g for p in f])))
                 clusters = [(f"{capa} #{idx_g + 1}", g) for idx_g, g in enumerate(grupos)]
         else:
             if separar_suelo:
@@ -251,13 +254,30 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                 "name": nombre_sys,
                 "origin": [round(ox, 2), round(oy, 2), round(oz, 2)],
                 "color": color,
-                "flown": es_volado
+                "flown": es_volado,
+                "n_faces": len(grupo_caras)
             })
 
     return mallas_json, sistemas
 
 
+def clasificar_modelo_caja(part_name):
+    p = str(part_name).upper().strip()
+    if any(k in p for k in ["FRAME", "HOIST", "CHAIN", "AIMING", "ADAPTER", "CABLE", "CASE", "COVER", "D80", "D40", "D20", "D12", "DS10", "RACK", "BUMPER"]):
+        return None
+    if re.search(r"\b(KSL|GSL|XSL)\d*", p) and "SUB" not in p:
+        return "KSL / GSL / XSL (2 ch)"
+    if "SL-SUB" in p or "GSL-SUB" in p or "KSL-SUB" in p or "XSL-SUB" in p:
+        return "SL-SUB (2 ch)"
+    if any(k in p for k in ["V-SUB", "J-SUB", "B22", "B6", "B4", "Y-SUB"]):
+        return "V-SUB / J-SUB / B22 (1 ch)"
+    if re.search(r"\b(V7P|V10P|V8|V12|Y7P|Y10P|Y8|Y12|T10|M4|M2|M6|E8|E12|AL60|AL90|A1|A2)\b", p):
+        return "V / Y / T / M4 (1 ch)"
+    return None
+
+
 def leer_partslist_csv(archivo):
+    archivo.seek(0)
     df = pd.read_csv(archivo, sep=";")
     df["Total_num"] = pd.to_numeric(df["Total"], errors="coerce")
     origen_actual = ""
@@ -270,83 +290,98 @@ def leer_partslist_csv(archivo):
     limpio = df[df["Total_num"].notna()][["Bloque", "d&b Part no.", "Part name", "Total_num"]].copy()
     limpio.rename(columns={"Total_num": "Cantidad"}, inplace=True)
     limpio["Cantidad"] = limpio["Cantidad"].astype(int)
+    limpio["Categoria"] = limpio["Part name"].apply(clasificar_modelo_caja)
     return limpio
 
 
-def generar_picks_iniciales(sistemas_base):
-    """Crea por defecto 1 Cable Pick en L y 1 en R situados detrás de los arrays volados."""
-    volados_l = [s["origin"] for s in sistemas_base if s["flown"] and s["origin"][1] <= 0]
-    volados_r = [s["origin"] for s in sistemas_base if s["flown"] and s["origin"][1] > 0]
-    filas = []
-
-    if volados_l:
-        arr = np.array(volados_l)
-        filas.append({
-            "Motor Pick": "Pick L",
-            "X": round(float(arr[:, 0].min()) - 2.0, 1),
-            "Y": round(float(arr[:, 1].mean()), 1),
-            "Z": round(max(1.0, float(arr[:, 2].max()) - 0.5), 1)
-        })
-    if volados_r:
-        arr = np.array(volados_r)
-        filas.append({
-            "Motor Pick": "Pick R",
-            "X": round(float(arr[:, 0].min()) - 2.0, 1),
-            "Y": round(float(arr[:, 1].mean()), 1),
-            "Z": round(max(1.0, float(arr[:, 2].max()) - 0.5), 1)
-        })
-    if not filas:
-        filas = [
-            {"Motor Pick": "Pick L", "X": 0.0, "Y": -7.5, "Z": 10.0},
-            {"Motor Pick": "Pick R", "X": 0.0, "Y":  7.5, "Z": 10.0},
-        ]
-    return pd.DataFrame(filas)
+def resumir_cajas_csv(df_parts):
+    """Agrupa las cajas reales del CSV por categoría y por bloque (PA, Outfill, Subs...)."""
+    solo_cajas = df_parts[df_parts["Categoria"].notna()].copy()
+    por_cat = solo_cajas.groupby("Categoria")["Cantidad"].sum().to_dict()
+    por_bloque = solo_cajas.groupby(["Bloque", "Categoria"])["Cantidad"].sum().reset_index()
+    return por_cat, por_bloque
 
 
-def generar_tiradas_iniciales(sistemas_base, nombres_racks, nombres_picks):
+def generar_tiradas_iniciales(sistemas_base, nombres_racks, df_parts=None):
+    """
+    Genera el Patch inicial cruzando DXF + CSV (si está cargado) y partiendo
+    SIEMPRE 'A plomo (Sin Pick)' para que el usuario monte los Picks en el 3D.
+    """
     filas = []
     r_l1 = nombres_racks[0]
     r_l2 = nombres_racks[1] if len(nombres_racks) > 1 else r_l1
     r_r1 = nombres_racks[2] if len(nombres_racks) > 2 else r_l1
     r_r2 = nombres_racks[3] if len(nombres_racks) > 3 else r_r1
 
-    pick_l = next((p for p in nombres_picks if p.endswith("L")), nombres_picks[0] if nombres_picks else DESEMBARCO_PLOMO)
-    pick_r = next((p for p in nombres_picks if p.endswith("R")), nombres_picks[-1] if nombres_picks else DESEMBARCO_PLOMO)
+    csv_volados = []
+    csv_subs = []
+    csv_point = []
+    if df_parts is not None:
+        _, por_bloque = resumir_cajas_csv(df_parts)
+        for _, b in por_bloque.iterrows():
+            blq = str(b["Bloque"]).lower()
+            cat = b["Categoria"]
+            cant = int(b["Cantidad"])
+            if "sub" in cat.lower():
+                csv_subs.append((b["Bloque"], cat, cant))
+            elif "ksl" in cat.lower() or any(w in blq for w in ["pa", "main", "outfill", "delay", "array"]):
+                csv_volados.append((b["Bloque"], cat, cant))
+            else:
+                csv_point.append((b["Bloque"], cat, cant))
+
+    subs_dxf = [s for s in sistemas_base if not s["flown"] and "sub" in s["name"].lower()]
+    total_subs_csv = sum(c for _, _, c in csv_subs) if csv_subs else 8
+    cat_sub_def = csv_subs[0][1] if csv_subs else "SL-SUB (2 ch)"
+
+    main_csv_total = csv_volados[0][2] if csv_volados else 18
+    main_csv_cat = csv_volados[0][1] if csv_volados else "KSL / GSL / XSL (2 ch)"
+    out_csv_total = csv_volados[1][2] if len(csv_volados) > 1 else 12
+    out_csv_cat = csv_volados[1][1] if len(csv_volados) > 1 else main_csv_cat
 
     for s in sistemas_base:
         nom = s["name"]
         es_izq = s["origin"][1] <= 0
-        des_def = (pick_l if es_izq else pick_r) if s["flown"] else DESEMBARCO_PLOMO
 
         if s["flown"]:
             rk_main = r_l1 if es_izq else r_r1
             rk_aux = r_l2 if es_izq else r_r2
-            if "#2" in nom or "#3" in nom or "outfill" in nom.lower():
+            es_secundario = ("#2" in nom or "#3" in nom or "outfill" in nom.lower())
+            cajas_lado = max(1, (out_csv_total if es_secundario else main_csv_total) // 2)
+            cat_caja = out_csv_cat if es_secundario else main_csv_cat
+            ch_caja = CANALES_POR_CAJA[cat_caja]
+
+            if ch_caja == 2 and cajas_lado > 6:
                 filas.append({
-                    "Sistema": nom, "Touring": rk_aux, "Caja": "KSL / GSL / XSL (2 ch)",
-                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": des_def
+                    "Sistema": nom, "Touring": rk_main, "Caja": cat_caja,
+                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": DESEMBARCO_PLOMO
+                })
+                filas.append({
+                    "Sistema": nom, "Touring": rk_aux, "Caja": cat_caja,
+                    "Modo": "1 caja/vía (AP)", "Cajas": cajas_lado - 6, "Cable": "NLT8 (4 ch)", "Desembarco": DESEMBARCO_PLOMO
                 })
             else:
+                cable_sug = "LK25 (12 ch)" if (cajas_lado * ch_caja) > 4 else "NLT8 (4 ch)"
                 filas.append({
-                    "Sistema": nom, "Touring": rk_main, "Caja": "KSL / GSL / XSL (2 ch)",
-                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": des_def
+                    "Sistema": nom, "Touring": rk_aux if es_secundario else rk_main, "Caja": cat_caja,
+                    "Modo": "1 caja/vía (AP)", "Cajas": cajas_lado, "Cable": cable_sug, "Desembarco": DESEMBARCO_PLOMO
                 })
-                filas.append({
-                    "Sistema": nom, "Touring": rk_aux, "Caja": "KSL / GSL / XSL (2 ch)",
-                    "Modo": "1 caja/vía (AP)", "Cajas": 3, "Cable": "NLT8 (4 ch)", "Desembarco": des_def
-                })
+
         elif "sub" in nom.lower():
             rk_sub = r_l2 if es_izq else r_r2
+            n_grupos_sub = max(1, len(subs_dxf))
+            cajas_sub = max(1, total_subs_csv // n_grupos_sub)
             filas.append({
-                "Sistema": nom, "Touring": rk_sub, "Caja": "SL-SUB (2 ch)",
-                "Modo": "1 caja/vía (AP)", "Cajas": 4, "Cable": "NLT8 + BO 2xNLT4 (4 ch)", "Desembarco": DESEMBARCO_PLOMO
+                "Sistema": nom, "Touring": rk_sub, "Caja": cat_sub_def,
+                "Modo": "1 caja/vía (AP)", "Cajas": cajas_sub, "Cable": "NLT8 + BO 2xNLT4 (4 ch)", "Desembarco": DESEMBARCO_PLOMO
             })
         else:
             rk_gen = r_l2 if es_izq else r_r2
+            cajas_pt = csv_point[0][2] if csv_point else 2
             filas.append({
                 "Sistema": nom, "Touring": rk_gen, "Caja": "V / Y / T / M4 (1 ch)",
-                "Modo": "1 caja/vía (AP)", "Cajas": 2, "Cable": "NLT4 (2 ch)", "Desembarco": DESEMBARCO_PLOMO
+                "Modo": "1 caja/vía (AP)", "Cajas": min(4, max(1, cajas_pt)), "Cable": "NLT4 (2 ch)", "Desembarco": DESEMBARCO_PLOMO
             })
+
     return pd.DataFrame(filas)
 
 
@@ -371,11 +406,13 @@ with st.sidebar:
     margen_coca = st.number_input("Margen peinado / coca (m)", value=4.0, step=0.5)
     seno_pick = st.number_input("Comba/Seno Cable Pick (m)", value=1.5, step=0.5)
 
-dxf_id = f"{archivo_dxf.name}_{separar_suelo}" if archivo_dxf is not None else "EJEMPLO"
+csv_name = archivo_csv.name if archivo_csv is not None else "NOCSV"
+dxf_id = f"{archivo_dxf.name}_{csv_name}_{separar_suelo}" if archivo_dxf is not None else f"EJEMPLO_{csv_name}"
+
 if archivo_dxf is not None:
     texto_dxf = archivo_dxf.getvalue().decode("utf-8", errors="replace")
     mallas_dxf, sistemas_base = parsear_dxf_arraycalc(texto_dxf, separar_suelo=separar_suelo)
-    st.sidebar.success(f"DXF cargado: {len(sistemas_base)} sistemas independientes detectados.")
+    st.sidebar.success(f"DXF cargado: {len(sistemas_base)} sistemas detectados.")
 else:
     mallas_dxf = []
     sistemas_base = [
@@ -390,113 +427,113 @@ else:
 sistemas_dict = {s["name"]: s for s in sistemas_base}
 nombres_sistemas = list(sistemas_dict.keys())
 
+df_parts = None
 etapas_csv = None
+cajas_csv_por_cat = {}
 if archivo_csv is not None:
     df_parts = leer_partslist_csv(archivo_csv)
     mask_amps = df_parts["Part name"].astype(str).str.upper().str.match(r"^D(80|40|20|12|6)\b")
     etapas_csv = int(df_parts.loc[mask_amps, "Cantidad"].sum())
+    cajas_csv_por_cat, _ = resumir_cajas_csv(df_parts)
     with st.expander("📦 Material detectado en PartsList CSV", expanded=False):
-        st.dataframe(df_parts, use_container_width=True, hide_index=True)
+        st.dataframe(df_parts[["Bloque", "d&b Part no.", "Part name", "Cantidad"]], use_container_width=True, hide_index=True)
 
 # ==========================================
-# 3. TOURING RACKS Y MOTORES CABLE PICK
+# 3. CONFIGURACIÓN BASE (TOURING RACKS Y PATCH)
 # ==========================================
-st.markdown("### 🎛️ 1. Touring Racks y Motores Cable Pick")
-col_rk_ed, col_pk_ed = st.columns([1.3, 1.0])
+with st.expander("🎛️ 1. Touring Racks y Patch de Tiradas (base para el 3D)", expanded=True):
+    col_rk_ed, col_pk_ed = st.columns([1.4, 0.9])
 
-with col_rk_ed:
-    st.caption("**Touring Racks** (arrastrables en rojo en el 3D):")
-    if "df_touring" not in st.session_state:
-        st.session_state.df_touring = pd.DataFrame([
-            {"Touring": "Touring L1", "Etapas": 3, "X": -4.0, "Y": -9.5,  "Z": 0.0},
-            {"Touring": "Touring L2", "Etapas": 3, "X": -4.0, "Y": -10.5, "Z": 0.0},
-            {"Touring": "Touring R1", "Etapas": 3, "X": -4.0, "Y":  9.5,  "Z": 0.0},
-            {"Touring": "Touring R2", "Etapas": 3, "X": -4.0, "Y":  10.5, "Z": 0.0},
-        ])
-    df_touring_edit = st.data_editor(
-        st.session_state.df_touring,
+    with col_rk_ed:
+        st.caption("**Touring Racks** (luego puedes arrastrarlos libremente en el 3D):")
+        if "df_touring" not in st.session_state:
+            st.session_state.df_touring = pd.DataFrame([
+                {"Touring": "Touring L1", "Etapas": 3, "X": -4.0, "Y": -9.5,  "Z": 0.0},
+                {"Touring": "Touring L2", "Etapas": 3, "X": -4.0, "Y": -10.5, "Z": 0.0},
+                {"Touring": "Touring R1", "Etapas": 3, "X": -4.0, "Y":  9.5,  "Z": 0.0},
+                {"Touring": "Touring R2", "Etapas": 3, "X": -4.0, "Y":  10.5, "Z": 0.0},
+            ])
+        df_touring_edit = st.data_editor(
+            st.session_state.df_touring,
+            num_rows="dynamic",
+            use_container_width=True,
+            key="editor_touring",
+            column_config={
+                "Touring": st.column_config.TextColumn("Nombre Touring"),
+                "Etapas": st.column_config.NumberColumn("Etapas", min_value=1, max_value=12, step=1),
+                "X": st.column_config.NumberColumn("X", step=0.5),
+                "Y": st.column_config.NumberColumn("Y", step=0.5),
+                "Z": st.column_config.NumberColumn("Z", step=0.5),
+            }
+        )
+
+    with col_pk_ed:
+        st.caption("**Motores Pick iniciales (opcional):** Por defecto todo nace **a plomo** y los creas clicando en el cable dentro del 3D.")
+        if "df_picks_manual" not in st.session_state:
+            st.session_state.df_picks_manual = pd.DataFrame(columns=["Motor Pick", "X", "Y", "Z"])
+        df_picks_edit = st.data_editor(
+            st.session_state.df_picks_manual,
+            num_rows="dynamic",
+            use_container_width=True,
+            key="editor_picks_manual",
+            column_config={
+                "Motor Pick": st.column_config.TextColumn("Nombre Motor"),
+                "X": st.column_config.NumberColumn("X", step=0.5),
+                "Y": st.column_config.NumberColumn("Y", step=0.5),
+                "Z": st.column_config.NumberColumn("Z", step=0.5),
+            }
+        )
+
+    racks_list = []
+    for _, r in df_touring_edit.iterrows():
+        if pd.notna(r["Touring"]) and str(r["Touring"]).strip():
+            et = int(r["Etapas"]) if pd.notna(r["Etapas"]) else 3
+            racks_list.append({
+                "name": str(r["Touring"]).strip(),
+                "amps": et,
+                "channels": et * 4,
+                "pos": [float(r["X"]), float(r["Y"]), float(r["Z"])]
+            })
+
+    picks_list = []
+    for _, p in df_picks_edit.iterrows():
+        if pd.notna(p.get("Motor Pick")) and str(p["Motor Pick"]).strip():
+            picks_list.append({
+                "name": str(p["Motor Pick"]).strip(),
+                "pos": [
+                    float(p["X"]) if pd.notna(p["X"]) else 0.0,
+                    float(p["Y"]) if pd.notna(p["Y"]) else 0.0,
+                    float(p["Z"]) if pd.notna(p["Z"]) else 10.0,
+                ]
+            })
+
+    nombres_racks = [r["name"] for r in racks_list] if racks_list else ["Touring L1"]
+    opciones_desembarco = [DESEMBARCO_PLOMO] + [p["name"] for p in picks_list]
+
+    st.markdown("**🔌 Patch de Tiradas** (nace todo a plomo; el desembarco lo gestionas clicando en cada cable en el 3D):")
+    if "df_tiradas" not in st.session_state or st.session_state.get("last_dxf_id") != dxf_id:
+        st.session_state.df_tiradas = generar_tiradas_iniciales(sistemas_base, nombres_racks, df_parts=df_parts)
+        st.session_state.last_dxf_id = dxf_id
+
+    df_tiradas_edit = st.data_editor(
+        st.session_state.df_tiradas,
         num_rows="dynamic",
         use_container_width=True,
-        key="editor_touring",
+        key=f"editor_tiradas_{dxf_id}",
         column_config={
-            "Touring": st.column_config.TextColumn("Nombre Touring"),
-            "Etapas": st.column_config.NumberColumn("Etapas", min_value=1, max_value=12, step=1),
-            "X": st.column_config.NumberColumn("X", step=0.5),
-            "Y": st.column_config.NumberColumn("Y", step=0.5),
-            "Z": st.column_config.NumberColumn("Z", step=0.5),
+            "Sistema": st.column_config.SelectboxColumn("Sistema (DXF)", options=nombres_sistemas, required=True),
+            "Touring": st.column_config.SelectboxColumn("Touring Rack", options=nombres_racks, required=True),
+            "Caja": st.column_config.SelectboxColumn("Modelo / Canales", options=list(CANALES_POR_CAJA.keys()), required=True),
+            "Modo": st.column_config.SelectboxColumn("Modo / Linkeo", options=["1 caja/vía (AP)", "Link x2 (2 cajas/vía)"], required=True),
+            "Cajas": st.column_config.NumberColumn("Nº Cajas", min_value=1, max_value=48, step=1, required=True),
+            "Cable": st.column_config.SelectboxColumn("Tipo de Cable", options=list(CAPACIDAD_CABLE.keys()), required=True),
+            "Desembarco": st.column_config.SelectboxColumn("Desembarco inicial", options=opciones_desembarco, required=True),
         }
     )
-
-with col_pk_ed:
-    st.caption("**Motores Cable Pick** (arrastrables en amarillo; varios arrays pueden compartir el mismo motor):")
-    if "df_picks" not in st.session_state or st.session_state.get("last_dxf_picks") != dxf_id:
-        st.session_state.df_picks = generar_picks_iniciales(sistemas_base)
-        st.session_state.last_dxf_picks = dxf_id
-    df_picks_edit = st.data_editor(
-        st.session_state.df_picks,
-        num_rows="dynamic",
-        use_container_width=True,
-        key=f"editor_picks_{dxf_id}",
-        column_config={
-            "Motor Pick": st.column_config.TextColumn("Nombre Motor"),
-            "X": st.column_config.NumberColumn("X", step=0.5),
-            "Y": st.column_config.NumberColumn("Y", step=0.5),
-            "Z": st.column_config.NumberColumn("Z", step=0.5),
-        }
-    )
-
-racks_list = []
-for _, r in df_touring_edit.iterrows():
-    if pd.notna(r["Touring"]) and str(r["Touring"]).strip():
-        et = int(r["Etapas"]) if pd.notna(r["Etapas"]) else 3
-        racks_list.append({
-            "name": str(r["Touring"]).strip(),
-            "amps": et,
-            "channels": et * 4,
-            "pos": [float(r["X"]), float(r["Y"]), float(r["Z"])]
-        })
-
-picks_list = []
-for _, p in df_picks_edit.iterrows():
-    if pd.notna(p["Motor Pick"]) and str(p["Motor Pick"]).strip():
-        picks_list.append({
-            "name": str(p["Motor Pick"]).strip(),
-            "pos": [float(p["X"]), float(p["Y"]), float(p["Z"])]
-        })
-
-nombres_racks = [r["name"] for r in racks_list] if racks_list else ["Touring L1"]
-nombres_picks = [p["name"] for p in picks_list]
-opciones_desembarco = [DESEMBARCO_PLOMO] + nombres_picks
-
-# ==========================================
-# 4. TABLA DE TIRADAS (PATCH + ELECCIÓN DE DESEMBARCO)
-# ==========================================
-st.markdown("### 🔌 2. Patch de Tiradas y Desembarco")
-st.caption("En **Desembarco** puedes elegir **A plomo (Sin Pick)** o asignar cualquier motor de la tabla superior (dos arrays pueden ir al mismo motor).")
-
-if "df_tiradas" not in st.session_state or st.session_state.get("last_dxf_id") != dxf_id:
-    st.session_state.df_tiradas = generar_tiradas_iniciales(sistemas_base, nombres_racks, nombres_picks)
-    st.session_state.last_dxf_id = dxf_id
-
-df_tiradas_edit = st.data_editor(
-    st.session_state.df_tiradas,
-    num_rows="dynamic",
-    use_container_width=True,
-    key=f"editor_tiradas_{dxf_id}",
-    column_config={
-        "Sistema": st.column_config.SelectboxColumn("Sistema (DXF)", options=nombres_sistemas, required=True),
-        "Touring": st.column_config.SelectboxColumn("Touring Rack", options=nombres_racks, required=True),
-        "Caja": st.column_config.SelectboxColumn("Modelo / Canales", options=list(CANALES_POR_CAJA.keys()), required=True),
-        "Modo": st.column_config.SelectboxColumn("Modo / Linkeo", options=["1 caja/vía (AP)", "Link x2 (2 cajas/vía)"], required=True),
-        "Cajas": st.column_config.NumberColumn("Nº Cajas", min_value=1, max_value=48, step=1, required=True),
-        "Cable": st.column_config.SelectboxColumn("Tipo de Cable", options=list(CAPACIDAD_CABLE.keys()), required=True),
-        "Desembarco": st.column_config.SelectboxColumn("Desembarco", options=opciones_desembarco, required=True),
-    }
-)
 
 canales_usados_por_rack = defaultdict(int)
+cajas_patch_por_cat = defaultdict(int)
 tiradas_3d = []
-resumen_patch = []
 
 for idx, row in df_tiradas_edit.iterrows():
     sis = row.get("Sistema")
@@ -518,18 +555,15 @@ for idx, row in df_tiradas_edit.iterrows():
     breakouts = num_mangueras if "BO" in cable else 0
 
     canales_usados_por_rack[rk] += canales_req
-
-    resumen_patch.append({
-        "Sistema": sis, "Touring": rk, "Desembarco": desembarco,
-        "Cajas": f"{cajas}× {caja.split(' (')[0]}",
-        "Canales": canales_req, "Cable": cable, "Mangueras": num_mangueras, "BO": breakouts
-    })
+    cajas_patch_por_cat[caja] += cajas
 
     tiradas_3d.append({
-        "id": idx,
+        "id": int(idx),
         "system": sis,
         "rack": rk,
         "desembarco": desembarco,
+        "cajas": cajas,
+        "modelo": caja.split(" (")[0],
         "channels": canales_req,
         "cableType": cable,
         "cableCount": num_mangueras,
@@ -537,32 +571,39 @@ for idx, row in df_tiradas_edit.iterrows():
         "color": COLOR_CABLE.get(cable, "#ffffff"),
     })
 
-col_occ, col_res = st.columns([1.05, 1.45])
-with col_occ:
-    st.markdown("**📊 Ocupación por Touring Rack**")
+# Indicadores rápidos de ocupación + cruce con CSV
+c_occ, c_val = st.columns([1.2, 1.0])
+with c_occ:
     filas_occ = []
     for rk in racks_list:
         usados = canales_usados_por_rack.get(rk["name"], 0)
         libres = rk["channels"] - usados
         filas_occ.append({
             "Touring": rk["name"], "Etapas": rk["amps"],
-            "Cap": f"{rk['channels']} ch", "Usados": f"{usados} ch",
-            "Libres": f"{libres} ch", "Estado": "✅ OK" if libres >= 0 else f"⚠️ -{abs(libres)} ch"
+            "Usados": f"{usados}/{rk['channels']} ch",
+            "Estado": "✅ OK" if libres >= 0 else f"⚠️ -{abs(libres)} ch"
         })
         rk["usedChannels"] = usados
     st.dataframe(pd.DataFrame(filas_occ), use_container_width=True, hide_index=True)
-    if etapas_csv is not None:
-        st.caption(f"Etapas ubicadas: **{sum(r['amps'] for r in racks_list)}** | Etapas en CSV ArrayCalc: **{etapas_csv}**")
 
-with col_res:
-    st.markdown("**🧵 Resumen de Mangueras y Breakouts**")
-    if resumen_patch:
-        st.dataframe(pd.DataFrame(resumen_patch), use_container_width=True, hide_index=True)
+with c_val:
+    if df_parts is not None:
+        filas_val = []
+        todas_cats = sorted(set(list(cajas_csv_por_cat.keys()) + list(cajas_patch_por_cat.keys())))
+        for cat in todas_cats:
+            en_csv = cajas_csv_por_cat.get(cat, 0)
+            en_patch = cajas_patch_por_cat.get(cat, 0)
+            diff = en_patch - en_csv
+            est = "✅ Cuadra" if diff == 0 else (f"⚠️ Faltan {abs(diff)}" if diff < 0 else f"ℹ️ +{diff}")
+            filas_val.append({"Tipo Caja": cat.split(" (")[0], "CSV": en_csv, "Patch": en_patch, "Control": est})
+        st.dataframe(pd.DataFrame(filas_val), use_container_width=True, hide_index=True)
+    else:
+        st.info("💡 Sube el **PartsList CSV** de ArrayCalc en la barra lateral para validar automáticamente el nº de cajas y etapas.")
 
 # ==========================================
-# 5. VISOR 3D INTERACTIVO EN THREE.JS
+# 4. VISOR 3D CENTRALIZADO (CLIC EN CABLE -> PICKS + REPORT CSV)
 # ==========================================
-st.markdown("### 🌐 3. Visor 3D Interactivo (Arrastra Touring Racks y Motores Cable Pick)")
+st.markdown("### 🌐 2. Visor 3D Interactivo (Clic en un cable para crear o unir Cable Picks · Arrastra Racks y Picks)")
 
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -585,22 +626,33 @@ html_threejs = f"""
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
   body {{ background: #141820; color: #f0f4f8; overflow: hidden; }}
-  #container {{ position: relative; width: 100vw; height: 740px; }}
+  #container {{ position: relative; width: 100vw; height: 760px; }}
   canvas {{ display: block; width: 100%; height: 100%; }}
   .hud {{
-    position: absolute; background: rgba(20, 24, 32, 0.88);
-    border: 1px solid rgba(255,255,255,0.14); border-radius: 8px;
+    position: absolute; background: rgba(20, 24, 32, 0.90);
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 360px; line-height: 1.45; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 390px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
-  #hud-selected {{ bottom: 12px; left: 12px; min-width: 250px; display: none; }}
+  #hud-selected {{ bottom: 12px; left: 12px; width: 320px; display: none; line-height: 1.5; }}
   #hud-table {{ bottom: 12px; right: 12px; max-width: 600px; max-height: 270px; overflow-y: auto; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
     border-radius: 5px; padding: 5px 9px; cursor: pointer; font-size: 11px; font-weight: 600;
   }}
   button:hover {{ background: #374660; }}
+  button.primary {{ background: #0284c7; border-color: #38bdf8; }}
+  button.primary:hover {{ background: #0369a1; }}
+  button.success {{ background: #15803d; border-color: #4ade80; }}
+  button.success:hover {{ background: #166534; }}
+  button.danger {{ background: #991b1b; border-color: #f87171; }}
+  button.danger:hover {{ background: #7f1d1d; }}
+  .btn-row {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }}
+  select {{
+    background: #1e293b; color: #fff; border: 1px solid #475569;
+    border-radius: 5px; padding: 4px 6px; font-size: 11px; margin-top: 6px; width: 100%;
+  }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 11px; }}
   th, td {{ text-align: left; padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.1); }}
   th {{ color: #9fb3c8; font-weight: 600; }}
@@ -618,8 +670,9 @@ html_threejs = f"""
 <body>
 <div id="container">
   <div id="hud-help" class="hud">
-    <b>Controles 3D:</b><br>
-    • <b>Clic</b> en un <span style="color:#ff5c5c;">Touring Rack</span> o <span style="color:#f1c40f;">Motor Pick</span> → arrastra las flechas.<br>
+    <b>Trabajo en 3D:</b><br>
+    • <b>Clic en un cable</b> → crear un <span style="color:#f1c40f;">Motor Pick</span>, unirlo a uno existente o volver a plomo.<br>
+    • <b>Clic en un <span style="color:#ff5c5c;">Touring</span> o <span style="color:#f1c40f;">Pick</span></b> → arrastrar con las flechas.<br>
     • <b>Leyenda:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
       <span style="color:#fb923c;">■ NLT8</span> &nbsp;
@@ -632,6 +685,7 @@ html_threejs = f"""
     <button onclick="setView('top')">Planta</button>
     <button onclick="setView('side')">Lateral</button>
     <button onclick="toggleWireframe()">Cajas: Sólido/CAD</button>
+    <button class="success" onclick="exportReportCSV()">📥 Descargar Report (CSV)</button>
   </div>
 
   <div id="hud-selected" class="hud"></div>
@@ -713,10 +767,13 @@ DATA.meshes.forEach((m) => {{
   scene.add(new THREE.LineSegments(eGeo, new THREE.LineBasicMaterial({{ color: 0x0b0e14, transparent: true, opacity: 0.85 }})));
 }});
 
-const draggables = [];
-
-// --- 3. TOURING RACKS ARRASTRABLES ---
+const draggableMeshes = [];
 const rackObjects = {{}};
+const pickObjects = {{}};
+let pickCounter = 1;
+let selectedRunEntry = null;
+
+// --- 3. TOURING RACKS ---
 DATA.racks.forEach((rk) => {{
   const nBlocks = Math.max(1, Math.ceil(rk.amps / 3));
   const widthY = 0.65 * nBlocks;
@@ -736,27 +793,32 @@ DATA.racks.forEach((rk) => {{
   group.userData = {{ type: 'rack', name: rk.name, amps: rk.amps, used: rk.usedChannels, cap: rk.channels }};
   box.userData = {{ parentGroup: group }};
   scene.add(group);
-  draggables.push(box);
+  draggableMeshes.push(box);
   rackObjects[rk.name] = group;
 }});
 
-// --- 4. MOTORES CABLE PICK INDEPENDIENTES Y COMPARTIBLES ---
-const pickObjects = {{}};
-DATA.picks.forEach((pk) => {{
+// --- 4. CREACIÓN DINÁMICA DE MOTORES CABLE PICK ---
+function createPickMesh(name, posThree) {{
   const pickGroup = new THREE.Group();
-  pickGroup.position.copy(acToThree(pk.pos));
-  const pickGeo = new THREE.OctahedronGeometry(0.34, 0);
+  pickGroup.position.copy(posThree);
+  const pickGeo = new THREE.OctahedronGeometry(0.35, 0);
   const pickMesh = new THREE.Mesh(pickGeo, new THREE.MeshStandardMaterial({{ color: 0xf1c40f, emissive: 0x554400 }}));
   pickMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(pickGeo), new THREE.LineBasicMaterial({{ color: 0x000000 }})));
   pickGroup.add(pickMesh);
-  pickGroup.userData = {{ type: 'pick', name: pk.name }};
+  pickGroup.userData = {{ type: 'pick', name: name, hitMesh: pickMesh }};
   pickMesh.userData = {{ parentGroup: pickGroup }};
   scene.add(pickGroup);
-  draggables.push(pickMesh);
-  pickObjects[pk.name] = pickGroup;
+  draggableMeshes.push(pickMesh);
+  pickObjects[name] = pickGroup;
+  return pickGroup;
+}}
+
+DATA.picks.forEach((pk) => {{
+  createPickMesh(pk.name, acToThree(pk.pos));
+  pickCounter++;
 }});
 
-// --- 5. PUNTOS DE ORIGEN DE CADA ARRAY / SISTEMA ---
+// --- 5. ORÍGENES DE SISTEMAS ---
 const sysOrigins = {{}};
 DATA.systems.forEach((sys) => {{
   const origin3 = acToThree(sys.origin);
@@ -769,15 +831,18 @@ DATA.systems.forEach((sys) => {{
   scene.add(origDot);
 }});
 
-// --- 6. TIRADAS DE CABLE ---
+// --- 6. TIRADAS DE CABLE CLICABLES ---
 const runEntries = [];
+const cableLines = [];
+
 DATA.runs.forEach((run, i) => {{
-  const line = new THREE.Line(
-    new THREE.BufferGeometry(),
-    new THREE.LineBasicMaterial({{ color: run.color }})
-  );
+  const mat = new THREE.LineBasicMaterial({{ color: run.color }});
+  const line = new THREE.Line(new THREE.BufferGeometry(), mat);
   scene.add(line);
-  runEntries.push({{ run, line, offsetIdx: i }});
+  const entry = {{ run, line, baseColor: run.color, offsetIdx: i, lastDist: 0, lastTotal: 0, lastTiro: '' }};
+  line.userData = {{ runEntry: entry }};
+  runEntries.push(entry);
+  cableLines.push(line);
 }});
 
 function redondearManguera(m) {{
@@ -790,10 +855,14 @@ function updateCablesAndTable() {{
   const tbody = document.getElementById('cable-tbody');
   tbody.innerHTML = '';
 
-  runEntries.forEach(({{ run, line, offsetIdx }}) => {{
+  runEntries.forEach((entry) => {{
+    const {{ run, line, offsetIdx }} = entry;
     const o = sysOrigins[run.system];
     const rkGroup = rackObjects[run.rack];
     if (!o || !rkGroup) return;
+
+    const isSel = selectedRunEntry && selectedRunEntry.run.system === run.system;
+    line.material.color.set(isSel ? '#ffffff' : entry.baseColor);
 
     const r = rkGroup.position;
     const pickGroup = (run.desembarco && run.desembarco !== DATA.plomoLabel) ? pickObjects[run.desembarco] : null;
@@ -825,13 +894,19 @@ function updateCablesAndTable() {{
     for (let i = 0; i < pts.length - 1; i++) dist += pts[i].distanceTo(pts[i + 1]);
     const total = dist + DATA.margenCoca;
     const tiro = redondearManguera(total);
+    entry.lastDist = dist;
+    entry.lastTotal = total;
+    entry.lastTiro = tiro;
+
     const cableShort = run.cableType.split(' (')[0];
     const boTxt = run.breakouts > 0 ? ` + ${{run.breakouts}}×BO` : '';
     const desShort = pickGroup ? run.desembarco : 'A plomo';
 
     const tr = document.createElement('tr');
+    tr.style.cursor = 'pointer';
+    tr.onclick = () => {{ selectCableEntry(entry); }};
     tr.innerHTML = `
-      <td><span style="color:${{run.color}}">●</span> ${{run.system}}</td>
+      <td><span style="color:${{entry.baseColor}}">●</span> ${{run.system}}</td>
       <td>${{desShort}}</td>
       <td>${{run.rack}}</td>
       <td>${{cableShort}}</td>
@@ -844,21 +919,190 @@ function updateCablesAndTable() {{
   updateSelectedHUD();
 }}
 
+function selectCableEntry(entry) {{
+  transform.detach();
+  selectedRunEntry = entry;
+  updateCablesAndTable();
+}}
+
+// --- ACCIONES DESDE EL HUD DE CABLE / PICK ---
+window.crearNuevoPickParaSeleccion = () => {{
+  if (!selectedRunEntry) return;
+  const sysName = selectedRunEntry.run.system;
+  const o = sysOrigins[sysName];
+  const lado = o.x < 0 ? 'L' : 'R';
+  const pickName = `Pick ${{lado}}${{pickCounter++}}`;
+  const pos3 = new THREE.Vector3(o.x, Math.max(1.5, o.y - 0.5), o.z - 2.2);
+  const newPick = createPickMesh(pickName, pos3);
+
+  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
+  runEntries.forEach(e => {{
+    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
+      e.run.desembarco = pickName;
+    }}
+  }});
+
+  selectedRunEntry = null;
+  transform.attach(newPick);
+  updateCablesAndTable();
+}};
+
+window.asignarPickExistente = (pickName) => {{
+  if (!selectedRunEntry || !pickName) return;
+  const sysName = selectedRunEntry.run.system;
+  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
+  runEntries.forEach(e => {{
+    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
+      e.run.desembarco = pickName;
+    }}
+  }});
+  updateCablesAndTable();
+}};
+
+window.volverAPlomoSeleccion = () => {{
+  if (!selectedRunEntry) return;
+  const sysName = selectedRunEntry.run.system;
+  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
+  runEntries.forEach(e => {{
+    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
+      e.run.desembarco = DATA.plomoLabel;
+    }}
+  }});
+  updateCablesAndTable();
+}};
+
+window.eliminarPickSeleccionado = () => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'pick') return;
+  const pName = obj.userData.name;
+
+  runEntries.forEach(e => {{
+    if (e.run.desembarco === pName) e.run.desembarco = DATA.plomoLabel;
+  }});
+
+  transform.detach();
+  scene.remove(obj);
+  const idx = draggableMeshes.indexOf(obj.userData.hitMesh);
+  if (idx >= 0) draggableMeshes.splice(idx, 1);
+  delete pickObjects[pName];
+  updateCablesAndTable();
+}};
+
 function updateSelectedHUD() {{
   const box = document.getElementById('hud-selected');
   const obj = transform.object;
-  if (!obj) {{ box.style.display = 'none'; return; }}
-  const ac = threeToAc(obj.position);
-  const extra = obj.userData.amps
-    ? ` (${{obj.userData.amps}} etapas · ${{obj.userData.used}}/${{obj.userData.cap}} ch)`
-    : '';
-  box.style.display = 'block';
-  box.innerHTML = `
-    <b>Seleccionado:</b> ${{obj.userData.name}}${{extra}}<br>
-    <span style="color:#9fb3c8;">Coords ArrayCalc:</span>
-    <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
-  `;
+
+  if (obj) {{
+    const ac = threeToAc(obj.position);
+    if (obj.userData.type === 'rack') {{
+      box.style.display = 'block';
+      box.innerHTML = `
+        <b>🎛️ ${{obj.userData.name}}</b> (${{obj.userData.amps}} etapas · ${{obj.userData.used}}/${{obj.userData.cap}} ch)<br>
+        <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
+      `;
+    }} else if (obj.userData.type === 'pick') {{
+      const conectados = runEntries.filter(e => e.run.desembarco === obj.userData.name).map(e => e.run.system);
+      const unicos = [...new Set(conectados)].join(', ') || 'Ninguno';
+      box.style.display = 'block';
+      box.innerHTML = `
+        <b>⛓️ Motor: ${{obj.userData.name}}</b><br>
+        <span style="color:#9fb3c8;">Sistemas colgados:</span> ${{unicos}}<br>
+        <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
+        <div class="btn-row">
+          <button class="danger" onclick="eliminarPickSeleccionado()">🗑️ Eliminar Pick (volver a plomo)</button>
+        </div>
+      `;
+    }}
+    return;
+  }}
+
+  if (selectedRunEntry) {{
+    const r = selectedRunEntry.run;
+    const picksDisponibles = Object.keys(pickObjects);
+    let selHtml = '';
+    if (picksDisponibles.length > 0) {{
+      const opts = picksDisponibles.map(p => `<option value="${{p}}" ${{r.desembarco === p ? 'selected' : ''}}>${{p}}</option>`).join('');
+      selHtml = `
+        <select onchange="asignarPickExistente(this.value)">
+          <option value="">— Unir a un Motor Pick existente —</option>
+          ${{opts}}
+        </select>
+      `;
+    }}
+
+    box.style.display = 'block';
+    box.innerHTML = `
+      <b>🔌 Cable seleccionado: ${{r.system}}</b><br>
+      <span style="color:#9fb3c8;">Tirada:</span> ${{r.cableCount}}× ${{r.cableType.split(' (')[0]}} (${{r.rack}})<br>
+      <span style="color:#9fb3c8;">Desembarco actual:</span> <b>${{r.desembarco}}</b><br>
+      <label style="font-size:11px; color:#cbd5e1; display:block; margin-top:4px;">
+        <input type="checkbox" id="chk-solo-tirada"> Aplicar solo a esta tirada (si no, a todo el array)
+      </label>
+      <div class="btn-row">
+        <button class="primary" onclick="crearNuevoPickParaSeleccion()">+ Nuevo Motor Pick</button>
+        <button onclick="volverAPlomoSeleccion()">⬇️ A plomo</button>
+      </div>
+      ${{selHtml}}
+    `;
+    return;
+  }}
+
+  box.style.display = 'none';
 }}
+
+// --- EXPORTAR REPORT CSV CONSOLIDADO DESDE EL 3D ---
+window.exportReportCSV = () => {{
+  const lines = [];
+  lines.push('=== DETALLE DE TIRADAS ===');
+  lines.push('Sistema;Desembarco;Touring Rack;Modelo;Cajas;Canales;Tipo Cable;Cantidad;Longitud Real (m);Total con Coca (m);Tiro Estandar;Breakouts 2xNLT4');
+
+  const resumenCarga = {{}};
+  let totalBO = 0;
+
+  runEntries.forEach(e => {{
+    const r = e.run;
+    const cableShort = r.cableType.split(' (')[0];
+    lines.push([
+      r.system, r.desembarco, r.rack, r.modelo, r.cajas, r.channels,
+      cableShort, r.cableCount, e.lastDist.toFixed(1), e.lastTotal.toFixed(1),
+      e.lastTiro, r.breakouts
+    ].join(';'));
+
+    const key = `${{cableShort}} - ${{e.lastTiro}}`;
+    resumenCarga[key] = (resumenCarga[key] || 0) + r.cableCount;
+    totalBO += r.breakouts;
+  }});
+
+  lines.push('');
+  lines.push('=== RESUMEN DE CARGA (LISTA DE MATERIAL) ===');
+  lines.push('Material;Cantidad');
+  Object.keys(resumenCarga).sort().forEach(k => {{
+    lines.push(`${{k}};${{resumenCarga[k]}}`);
+  }});
+  if (totalBO > 0) lines.push(`Breakout NLT8 a 2xNLT4;${{totalBO}}`);
+  const nPicks = Object.keys(pickObjects).length;
+  if (nPicks > 0) lines.push(`Motores Cable Pick;${{nPicks}}`);
+
+  lines.push('');
+  lines.push('=== POSICIONES FINALES 3D (ARRAYCALC X,Y,Z) ===');
+  lines.push('Elemento;Tipo;X Fondo (m);Y Ancho (m);Z Altura (m)');
+  Object.entries(rackObjects).forEach(([name, grp]) => {{
+    const ac = threeToAc(grp.position);
+    lines.push(`${{name}};Touring Rack;${{ac[0].toFixed(2)}};${{ac[1].toFixed(2)}};${{ac[2].toFixed(2)}}`);
+  }});
+  Object.entries(pickObjects).forEach(([name, grp]) => {{
+    const ac = threeToAc(grp.position);
+    lines.push(`${{name}};Motor Cable Pick;${{ac[0].toFixed(2)}};${{ac[1].toFixed(2)}};${{ac[2].toFixed(2)}}`);
+  }});
+
+  const blob = new Blob(["\\uFEFF" + lines.join('\\n')], {{ type: 'text/csv;charset=utf-8;' }});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'Report_Cableado_3D.csv';
+  a.click();
+  URL.revokeObjectURL(url);
+}};
 
 transform.addEventListener('objectChange', () => {{
   if (transform.object && transform.object.position.y < 0) transform.object.position.y = 0;
@@ -866,6 +1110,7 @@ transform.addEventListener('objectChange', () => {{
 }});
 
 const raycaster = new THREE.Raycaster();
+raycaster.params.Line.threshold = 0.35;
 const mouse = new THREE.Vector2();
 let pointerDownPos = null;
 
@@ -879,18 +1124,36 @@ renderer.domElement.addEventListener('pointerup', (e) => {{
   mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(mouse, camera);
 
-  const hits = raycaster.intersectObjects(draggables, false);
-  if (hits.length > 0) {{
-    transform.attach(hits[0].object.userData.parentGroup);
-    updateSelectedHUD();
-  }} else if (!transform.dragging) {{
+  // 1) Prioridad: Racks o Motores Pick
+  const hitsObj = raycaster.intersectObjects(draggableMeshes, false);
+  if (hitsObj.length > 0) {{
+    selectedRunEntry = null;
+    transform.attach(hitsObj[0].object.userData.parentGroup);
+    updateCablesAndTable();
+    return;
+  }}
+
+  // 2) Comprobar clic en un cable
+  const hitsCable = raycaster.intersectObjects(cableLines, false);
+  if (hitsCable.length > 0) {{
+    selectCableEntry(hitsCable[0].object.userData.runEntry);
+    return;
+  }}
+
+  // 3) Clic en el vacío -> deseleccionar
+  if (!transform.dragging) {{
     transform.detach();
-    updateSelectedHUD();
+    selectedRunEntry = null;
+    updateCablesAndTable();
   }}
 }});
 
 window.addEventListener('keydown', (e) => {{
-  if (e.key === 'Escape') {{ transform.detach(); updateSelectedHUD(); }}
+  if (e.key === 'Escape') {{
+    transform.detach();
+    selectedRunEntry = null;
+    updateCablesAndTable();
+  }}
 }});
 
 window.setView = (mode) => {{
@@ -924,4 +1187,4 @@ animate();
 </html>
 """
 
-components.html(html_threejs, height=750, scrolling=False)
+components.html(html_threejs, height=770, scrolling=False)
