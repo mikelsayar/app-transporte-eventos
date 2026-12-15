@@ -260,6 +260,97 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
             })
 
     return mallas_json, sistemas
+    def leer_partslist_csv(archivo):
+    df = pd.read_csv(archivo, sep=";")
+    df["Total_num"] = pd.to_numeric(df["Total"], errors="coerce")
+    origen_actual = ""
+    origenes = []
+    for _, row in df.iterrows():
+        if pd.notna(row["Origin"]) and str(row["Origin"]).strip() != "--":
+            origen_actual = str(row["Origin"]).strip()
+        origenes.append(origen_actual)
+    df["Bloque"] = origenes
+    limpio = df[df["Total_num"].notna()][["Bloque", "d&b Part no.", "Part name", "Total_num"]].copy()
+    limpio.rename(columns={"Total_num": "Cantidad"}, inplace=True)
+    limpio["Cantidad"] = limpio["Cantidad"].astype(int)
+    return limpio
+
+
+def generar_picks_iniciales(sistemas_base):
+    """Crea por defecto 1 Cable Pick en L y 1 en R situados detrás de los arrays volados."""
+    volados_l = [s["origin"] for s in sistemas_base if s["flown"] and s["origin"][1] <= 0]
+    volados_r = [s["origin"] for s in sistemas_base if s["flown"] and s["origin"][1] > 0]
+    filas = []
+
+    if volados_l:
+        arr = np.array(volados_l)
+        filas.append({
+            "Motor Pick": "Pick L",
+            "X": round(float(arr[:, 0].min()) - 2.0, 1),
+            "Y": round(float(arr[:, 1].mean()), 1),
+            "Z": round(max(1.0, float(arr[:, 2].max()) - 0.5), 1)
+        })
+    if volados_r:
+        arr = np.array(volados_r)
+        filas.append({
+            "Motor Pick": "Pick R",
+            "X": round(float(arr[:, 0].min()) - 2.0, 1),
+            "Y": round(float(arr[:, 1].mean()), 1),
+            "Z": round(max(1.0, float(arr[:, 2].max()) - 0.5), 1)
+        })
+    if not filas:
+        filas = [
+            {"Motor Pick": "Pick L", "X": 0.0, "Y": -7.5, "Z": 10.0},
+            {"Motor Pick": "Pick R", "X": 0.0, "Y":  7.5, "Z": 10.0},
+        ]
+    return pd.DataFrame(filas)
+
+
+def generar_tiradas_iniciales(sistemas_base, nombres_racks, nombres_picks):
+    filas = []
+    r_l1 = nombres_racks[0]
+    r_l2 = nombres_racks[1] if len(nombres_racks) > 1 else r_l1
+    r_r1 = nombres_racks[2] if len(nombres_racks) > 2 else r_l1
+    r_r2 = nombres_racks[3] if len(nombres_racks) > 3 else r_r1
+
+    pick_l = next((p for p in nombres_picks if p.endswith("L")), nombres_picks[0] if nombres_picks else DESEMBARCO_PLOMO)
+    pick_r = next((p for p in nombres_picks if p.endswith("R")), nombres_picks[-1] if nombres_picks else DESEMBARCO_PLOMO)
+
+    for s in sistemas_base:
+        nom = s["name"]
+        es_izq = s["origin"][1] <= 0
+        des_def = (pick_l if es_izq else pick_r) if s["flown"] else DESEMBARCO_PLOMO
+
+        if s["flown"]:
+            rk_main = r_l1 if es_izq else r_r1
+            rk_aux = r_l2 if es_izq else r_r2
+            if "#2" in nom or "#3" in nom or "outfill" in nom.lower():
+                filas.append({
+                    "Sistema": nom, "Touring": rk_aux, "Caja": "KSL / GSL / XSL (2 ch)",
+                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": des_def
+                })
+            else:
+                filas.append({
+                    "Sistema": nom, "Touring": rk_main, "Caja": "KSL / GSL / XSL (2 ch)",
+                    "Modo": "1 caja/vía (AP)", "Cajas": 6, "Cable": "LK25 (12 ch)", "Desembarco": des_def
+                })
+                filas.append({
+                    "Sistema": nom, "Touring": rk_aux, "Caja": "KSL / GSL / XSL (2 ch)",
+                    "Modo": "1 caja/vía (AP)", "Cajas": 3, "Cable": "NLT8 (4 ch)", "Desembarco": des_def
+                })
+        elif "sub" in nom.lower():
+            rk_sub = r_l2 if es_izq else r_r2
+            filas.append({
+                "Sistema": nom, "Touring": rk_sub, "Caja": "SL-SUB (2 ch)",
+                "Modo": "1 caja/vía (AP)", "Cajas": 4, "Cable": "NLT8 + BO 2xNLT4 (4 ch)", "Desembarco": DESEMBARCO_PLOMO
+            })
+        else:
+            rk_gen = r_l2 if es_izq else r_r2
+            filas.append({
+                "Sistema": nom, "Touring": rk_gen, "Caja": "V / Y / T / M4 (1 ch)",
+                "Modo": "1 caja/vía (AP)", "Cajas": 2, "Cable": "NLT4 (2 ch)", "Desembarco": DESEMBARCO_PLOMO
+            })
+    return pd.DataFrame(filas)
 
 # ==========================================
 # 2. BARRA LATERAL: ARCHIVOS Y ESCENARIO
