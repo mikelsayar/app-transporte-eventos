@@ -35,6 +35,7 @@ COLOR_CABLE = {
 
 DESEMBARCO_PLOMO = "A plomo (Sin Pick)"
 
+
 # ==========================================
 # 1. PARSER DXF CON DETECCIÓN MULTI-ARRAY 3D
 # ==========================================
@@ -47,7 +48,6 @@ def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
     if not caras:
         return []
 
-    # Paso 1: componentes conectados por vértices compartidos (redondeo a 2 cm)
     vert_a_caras = defaultdict(list)
     for idx, pts in enumerate(caras):
         for p in pts:
@@ -76,7 +76,6 @@ def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
         bloques_caras.append(comp)
         bloques_pts.append(np.unique(np.array([p for f in comp for p in f]), axis=0))
 
-    # Paso 2: fusionar bloques cuya distancia mínima real entre vértices <= umbral_m
     n_b = len(bloques_caras)
     vis_b = [False] * n_b
     clusters = []
@@ -98,7 +97,6 @@ def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
                     continue
                 pts_v = bloques_pts[v]
                 min_v, max_v = pts_v.min(axis=0), pts_v.max(axis=0)
-                # Filtro rápido por bounding box antes de calcular distancias
                 if np.any(min_u > max_v + umbral_m) or np.any(min_v > max_u + umbral_m):
                     continue
                 dist_min = np.linalg.norm(pts_u[:, None, :] - pts_v[None, :, :], axis=2).min()
@@ -107,7 +105,6 @@ def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
                     cola.append(v)
         clusters.append(grupo)
 
-    # Ordenar de mayor a menor nº de caras (Main #1, Outfill #2...)
     clusters.sort(key=len, reverse=True)
     return clusters
 
@@ -198,14 +195,12 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
         if es_frame:
             clusters = [(capa, caras)]
         elif es_volado_capa:
-            # Volados: separar por distancia exacta entre vértices (12 cm)
             grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.12)
             if len(grupos) == 1:
                 clusters = [(capa, grupos[0])]
             else:
                 clusters = [(f"{capa} #{idx_g + 1}", g) for idx_g, g in enumerate(grupos)]
         else:
-            # Suelo (Subs / PointSource): agrupar por L y R salvo que el usuario pida separar cada caja
             if separar_suelo:
                 grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.15)
                 clusters = [(f"{capa} #{idx_g + 1}", g) for idx_g, g in enumerate(grupos)]
@@ -260,7 +255,9 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
             })
 
     return mallas_json, sistemas
-    def leer_partslist_csv(archivo):
+
+
+def leer_partslist_csv(archivo):
     df = pd.read_csv(archivo, sep=";")
     df["Total_num"] = pd.to_numeric(df["Total"], errors="coerce")
     origen_actual = ""
@@ -352,6 +349,7 @@ def generar_tiradas_iniciales(sistemas_base, nombres_racks, nombres_picks):
             })
     return pd.DataFrame(filas)
 
+
 # ==========================================
 # 2. BARRA LATERAL: ARCHIVOS Y ESCENARIO
 # ==========================================
@@ -359,7 +357,7 @@ with st.sidebar:
     st.header("📂 1. Archivos ArrayCalc")
     archivo_dxf = st.file_uploader("Subir geometría (.dxf)", type=["dxf"])
     archivo_csv = st.file_uploader("Subir PartsList (.csv)", type=["csv"])
-    separar_suelo = st.checkbox("Separar cada caja de suelo individualmente", value=False)  # <-- AÑADE ESTA LÍNEA
+    separar_suelo = st.checkbox("Separar cada caja de suelo individualmente", value=False)
 
     st.markdown("---")
     st.header("🎭 2. Escenario (Referencia)")
@@ -376,7 +374,7 @@ with st.sidebar:
 dxf_id = f"{archivo_dxf.name}_{separar_suelo}" if archivo_dxf is not None else "EJEMPLO"
 if archivo_dxf is not None:
     texto_dxf = archivo_dxf.getvalue().decode("utf-8", errors="replace")
-    mallas_dxf, sistemas_base = parsear_dxf_arraycalc(texto_dxf, separar_suelo=separar_suelo)  # <-- CAMBIO AQUÍ
+    mallas_dxf, sistemas_base = parsear_dxf_arraycalc(texto_dxf, separar_suelo=separar_suelo)
     st.sidebar.success(f"DXF cargado: {len(sistemas_base)} sistemas independientes detectados.")
 else:
     mallas_dxf = []
@@ -539,7 +537,6 @@ for idx, row in df_tiradas_edit.iterrows():
         "color": COLOR_CABLE.get(cable, "#ffffff"),
     })
 
-# Panel de ocupación por Touring Rack
 col_occ, col_res = st.columns([1.05, 1.45])
 with col_occ:
     st.markdown("**📊 Ocupación por Touring Rack**")
@@ -804,7 +801,6 @@ function updateCablesAndTable() {{
     const pts = [new THREE.Vector3(o.x + sep, o.y, o.z)];
 
     if (pickGroup) {{
-      // Salto con seno/comba al motor compartido o individual + bajada a plomo
       const p = pickGroup.position;
       const mid = new THREE.Vector3(
         (o.x + p.x) / 2 + sep,
@@ -817,7 +813,6 @@ function updateCablesAndTable() {{
       pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
       pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
     }} else {{
-      // Bajada directa a plomo desde el array/caja al suelo
       pts.push(new THREE.Vector3(o.x + sep, 0.05, o.z));
       pts.push(new THREE.Vector3(r.x + sep, 0.05, o.z));
       pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
