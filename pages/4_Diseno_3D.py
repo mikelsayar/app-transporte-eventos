@@ -681,3 +681,208 @@ DATA.racks.forEach((rk) => {{
   const widthY = 0.65 * nBlocks;
   const heightZ = 1.05;
   const depthX = 0.8;
+  const sobrecarga = rk.usedChannels > rk.channels;
+
+  const group = new THREE.Group();
+  group.position.copy(acToThree(rk.pos));
+
+  const boxGeo = new THREE.BoxGeometry(widthY, heightZ, depthX);
+  const box = new THREE.Mesh(boxGeo, new THREE.MeshStandardMaterial({{ color: sobrecarga ? 0xff0044 : 0xd62728, roughness: 0.4 }}));
+  box.position.y = heightZ / 2;
+  group.add(box);
+  box.add(new THREE.LineSegments(new THREE.EdgesGeometry(boxGeo), new THREE.LineBasicMaterial({{ color: 0xffffff }})));
+
+  group.userData = {{ type: 'rack', name: rk.name, amps: rk.amps, used: rk.usedChannels, cap: rk.channels }};
+  box.userData = {{ parentGroup: group }};
+  scene.add(group);
+  draggables.push(box);
+  rackObjects[rk.name] = group;
+}});
+
+// --- 4. MOTORES CABLE PICK INDEPENDIENTES Y COMPARTIBLES ---
+const pickObjects = {{}};
+DATA.picks.forEach((pk) => {{
+  const pickGroup = new THREE.Group();
+  pickGroup.position.copy(acToThree(pk.pos));
+  const pickGeo = new THREE.OctahedronGeometry(0.34, 0);
+  const pickMesh = new THREE.Mesh(pickGeo, new THREE.MeshStandardMaterial({{ color: 0xf1c40f, emissive: 0x554400 }}));
+  pickMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(pickGeo), new THREE.LineBasicMaterial({{ color: 0x000000 }})));
+  pickGroup.add(pickMesh);
+  pickGroup.userData = {{ type: 'pick', name: pk.name }};
+  pickMesh.userData = {{ parentGroup: pickGroup }};
+  scene.add(pickGroup);
+  draggables.push(pickMesh);
+  pickObjects[pk.name] = pickGroup;
+}});
+
+// --- 5. PUNTOS DE ORIGEN DE CADA ARRAY / SISTEMA ---
+const sysOrigins = {{}};
+DATA.systems.forEach((sys) => {{
+  const origin3 = acToThree(sys.origin);
+  sysOrigins[sys.name] = origin3;
+  const origDot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.16, 12, 12),
+    new THREE.MeshBasicMaterial({{ color: sys.color }})
+  );
+  origDot.position.copy(origin3);
+  scene.add(origDot);
+}});
+
+// --- 6. TIRADAS DE CABLE ---
+const runEntries = [];
+DATA.runs.forEach((run, i) => {{
+  const line = new THREE.Line(
+    new THREE.BufferGeometry(),
+    new THREE.LineBasicMaterial({{ color: run.color }})
+  );
+  scene.add(line);
+  runEntries.push({{ run, line, offsetIdx: i }});
+}});
+
+function redondearManguera(m) {{
+  const est = [5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 75, 100];
+  for (const e of est) if (m <= e) return `${{e}}m`;
+  return `${{Math.ceil(m / 10) * 10}}m`;
+}}
+
+function updateCablesAndTable() {{
+  const tbody = document.getElementById('cable-tbody');
+  tbody.innerHTML = '';
+
+  runEntries.forEach(({{ run, line, offsetIdx }}) => {{
+    const o = sysOrigins[run.system];
+    const rkGroup = rackObjects[run.rack];
+    if (!o || !rkGroup) return;
+
+    const r = rkGroup.position;
+    const pickGroup = (run.desembarco && run.desembarco !== DATA.plomoLabel) ? pickObjects[run.desembarco] : null;
+    const sep = ((offsetIdx % 5) - 2) * 0.05;
+    const pts = [new THREE.Vector3(o.x + sep, o.y, o.z)];
+
+    if (pickGroup) {{
+      // Salto con seno/comba al motor compartido o individual + bajada a plomo
+      const p = pickGroup.position;
+      const mid = new THREE.Vector3(
+        (o.x + p.x) / 2 + sep,
+        Math.max(0.5, Math.min(o.y, p.y) - DATA.senoPick),
+        (o.z + p.z) / 2
+      );
+      pts.push(mid, new THREE.Vector3(p.x + sep, p.y, p.z));
+      pts.push(new THREE.Vector3(p.x + sep, 0.05, p.z));
+      pts.push(new THREE.Vector3(r.x + sep, 0.05, p.z));
+      pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
+      pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
+    }} else {{
+      // Bajada directa a plomo desde el array/caja al suelo
+      pts.push(new THREE.Vector3(o.x + sep, 0.05, o.z));
+      pts.push(new THREE.Vector3(r.x + sep, 0.05, o.z));
+      pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
+      pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
+    }}
+
+    line.geometry.setFromPoints(pts);
+
+    let dist = 0;
+    for (let i = 0; i < pts.length - 1; i++) dist += pts[i].distanceTo(pts[i + 1]);
+    const total = dist + DATA.margenCoca;
+    const tiro = redondearManguera(total);
+    const cableShort = run.cableType.split(' (')[0];
+    const boTxt = run.breakouts > 0 ? ` + ${{run.breakouts}}×BO` : '';
+    const desShort = pickGroup ? run.desembarco : 'A plomo';
+
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><span style="color:${{run.color}}">●</span> ${{run.system}}</td>
+      <td>${{desShort}}</td>
+      <td>${{run.rack}}</td>
+      <td>${{cableShort}}</td>
+      <td>${{dist.toFixed(1)}}m</td>
+      <td><span class="badge">${{run.cableCount}}× ${{tiro}}${{boTxt}}</span></td>
+    `;
+    tbody.appendChild(tr);
+  }});
+
+  updateSelectedHUD();
+}}
+
+function updateSelectedHUD() {{
+  const box = document.getElementById('hud-selected');
+  const obj = transform.object;
+  if (!obj) {{ box.style.display = 'none'; return; }}
+  const ac = threeToAc(obj.position);
+  const extra = obj.userData.amps
+    ? ` (${{obj.userData.amps}} etapas · ${{obj.userData.used}}/${{obj.userData.cap}} ch)`
+    : '';
+  box.style.display = 'block';
+  box.innerHTML = `
+    <b>Seleccionado:</b> ${{obj.userData.name}}${{extra}}<br>
+    <span style="color:#9fb3c8;">Coords ArrayCalc:</span>
+    <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
+  `;
+}}
+
+transform.addEventListener('objectChange', () => {{
+  if (transform.object && transform.object.position.y < 0) transform.object.position.y = 0;
+  updateCablesAndTable();
+}});
+
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+let pointerDownPos = null;
+
+renderer.domElement.addEventListener('pointerdown', (e) => {{ pointerDownPos = {{ x: e.clientX, y: e.clientY }}; }});
+renderer.domElement.addEventListener('pointerup', (e) => {{
+  if (!pointerDownPos) return;
+  if (Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) > 5) return;
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+
+  const hits = raycaster.intersectObjects(draggables, false);
+  if (hits.length > 0) {{
+    transform.attach(hits[0].object.userData.parentGroup);
+    updateSelectedHUD();
+  }} else if (!transform.dragging) {{
+    transform.detach();
+    updateSelectedHUD();
+  }}
+}});
+
+window.addEventListener('keydown', (e) => {{
+  if (e.key === 'Escape') {{ transform.detach(); updateSelectedHUD(); }}
+}});
+
+window.setView = (mode) => {{
+  if (mode === 'foh')  {{ camera.position.set(0, 9, 26); orbit.target.set(0, 5, 0); }}
+  if (mode === 'top')  {{ camera.position.set(0, 34, 0.1); orbit.target.set(0, 0, 0); }}
+  if (mode === 'side') {{ camera.position.set(28, 8, 0); orbit.target.set(0, 5, 0); }}
+  orbit.update();
+}};
+
+let solidVisible = true;
+window.toggleWireframe = () => {{
+  solidVisible = !solidVisible;
+  dxfSolidMeshes.forEach(m => m.visible = solidVisible);
+}};
+
+window.addEventListener('resize', () => {{
+  camera.aspect = container.clientWidth / container.clientHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(container.clientWidth, container.clientHeight);
+}});
+
+updateCablesAndTable();
+function animate() {{
+  requestAnimationFrame(animate);
+  orbit.update();
+  renderer.render(scene, camera);
+}}
+animate();
+</script>
+</body>
+</html>
+"""
+
+components.html(html_threejs, height=750, scrolling=False)
