@@ -59,7 +59,6 @@ def analizar_modelo_caja(part_name):
 
 
 def es_material_no_linkable(texto_material):
-    """Comprueba si el texto del material corresponde a cajas que nunca se linkan."""
     t = str(texto_material).upper()
     if re.search(r"\b(SL|KSL|GSL)-G?SUB\b", t):
         return True
@@ -69,7 +68,7 @@ def es_material_no_linkable(texto_material):
 
 
 # ==========================================
-# 1. PARSER DXF (MULTI-ARRAY POR VÉRTICES)
+# 1. PARSER DXF (MULTI-ARRAY + CAJAS INDIVIDUALES FF)
 # ==========================================
 def agrupar_arrays_por_vertices(caras, umbral_m=0.12):
     if not caras:
@@ -195,7 +194,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                 return c
         return "#e377c2"
 
-    mallas_json, sistemas = [], []
+    mallas_json, sistemas, ff_boxes = [], [], []
 
     for capa, caras in sorted(capa_caras.items()):
         todos_capa = np.array([p for cara in caras for p in cara])
@@ -204,17 +203,33 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
 
         es_frame = "frame" in capa.lower()
         es_volado_capa = bool(todos_capa[:, 2].max() > 2.5)
+        es_sub_capa = "sub" in capa.lower()
+        es_point_capa = (not es_frame) and (not es_volado_capa) and (not es_sub_capa)
+
+        # Extraer cada caja individual de Frontfill / PointSource (ordenadas de L a R por Y)
+        if es_point_capa:
+            grupos_ff = agrupar_arrays_por_vertices(caras, umbral_m=0.15)
+            for g in grupos_ff:
+                pts_g = np.array([p for cara in g for p in cara])
+                ff_boxes.append({
+                    "pos": [
+                        round(float(pts_g[:, 0].min()), 2),
+                        round(float(pts_g[:, 1].mean()), 2),
+                        round(float(pts_g[:, 2].mean()), 2),
+                    ]
+                })
 
         if es_frame:
             clusters = [(capa, caras)]
         elif es_volado_capa:
             grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.12)
-            # Ordenar primero por fondo X (Main/Outfill antes que Delays) y luego por |Y| (Main antes que Outfill)
             grupos.sort(key=lambda g: (
                 round(np.mean([p[0] for f in g for p in f]) / 4.0),
                 abs(np.mean([p[1] for f in g for p in f]))
             ))
             clusters = [(capa, grupos[0])] if len(grupos) == 1 else [(f"{capa} #{k+1}", g) for k, g in enumerate(grupos)]
+        elif es_point_capa:
+            clusters = [(capa, caras)]
         else:
             if separar_suelo:
                 grupos = agrupar_arrays_por_vertices(caras, umbral_m=0.15)
@@ -247,7 +262,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                     edge_verts.extend(pts[k] + pts[(k + 1) % len(pts)])
 
             mallas_json.append({"name": nombre_sys, "color": color, "triangles": tri_verts, "edges": edge_verts})
-            if es_frame:
+            if es_frame or es_point_capa:
                 continue
 
             if es_volado:
@@ -258,7 +273,7 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
             else:
                 ox, oy, oz = float(pts_c[:, 0].min()), float(pts_c[:, 1].mean()), float(pts_c[:, 2].mean())
 
-            tipo_dxf = "array" if es_volado else ("sub" if "sub" in capa.lower() else "point")
+            tipo_dxf = "array" if es_volado else "sub"
             sistemas.append({
                 "name": nombre_sys,
                 "origin": [round(ox, 2), round(oy, 2), round(oz, 2)],
@@ -270,7 +285,12 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                 "mean_x": round(ox, 2),
             })
 
-    return mallas_json, sistemas
+    # Ordenar cajas de Frontfill de izquierda (Y más negativo) a derecha (Y más positivo)
+    ff_boxes.sort(key=lambda b: b["pos"][1])
+    for idx_ff, b in enumerate(ff_boxes):
+        b["label"] = f"FF{idx_ff + 1}"
+
+    return mallas_json, sistemas, ff_boxes
 
 
 # ==========================================
@@ -322,7 +342,6 @@ def leer_csv_arraycalc(archivo):
 
 
 def generar_touring_desde_csv(total_etapas):
-    """Autogenera Touring Racks (3 etapas máx/rack) repartidos simétricamente en L y R."""
     if not total_etapas or total_etapas <= 0:
         total_etapas = 12
     et_l = math.ceil(total_etapas / 2)
@@ -347,11 +366,7 @@ def generar_touring_desde_csv(total_etapas):
 
 
 def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
-    """
-    1) Bautiza los clusters del DXF con los nombres reales del CSV (Main, Outfill, Delay, Frontfill, SUB array).
-    2) Respeta estrictamente los modelos NO linkables (GSL, SL-SUB, KSL-SUB -> 1 caja/vía Fijo).
-    3) Para modelos linkables (KSL, XSL, XSL-SUB, V...), decide AP vs Link x2 descontando primero los canales fijos.
-    """
+    """Bautiza arrays y subs del DXF con el CSV y devuelve también info del Frontfill."""
     sistemas = [dict(s) for s in sistemas_dxf]
     racks_l = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if float(r["Y"]) < 0]
     racks_r = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if float(r["Y"]) >= 0]
@@ -370,19 +385,27 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
         mejor["libres"] -= ch_necesarios
         return mejor["name"]
 
+    ff_meta = {"nombre": "Frontfill", "modelo": "Frontfill", "ch_caja": 1}
+
     if csv_info is None or not csv_info["bloques"]:
         filas = []
         for s in sistemas:
-            ch_c = 2 if s["tipo"] in ("array", "sub") else 1
-            cajas = 6 if s["tipo"] == "array" else (4 if s["tipo"] == "sub" else 2)
+            ch_c = 2
+            cajas = 6 if s["tipo"] == "array" else 4
             modo_def = "1 caja/vía (Fijo)" if s["tipo"] == "sub" else "AP (1 caja/vía)"
-            cable = "LK25 (12 ch)" if s["tipo"] == "array" else ("NLT8 + BO 2xNLT4 (4 ch)" if s["tipo"] == "sub" else "NLT4 (2 ch)")
+            cable = "LK25 (12 ch)" if s["tipo"] == "array" else "NLT8 + BO 2xNLT4 (4 ch)"
             ch_req = cajas * ch_c
             filas.append({
                 "Sistema": s["name"], "Material": f"{cajas}× cajas", "Cajas": cajas, "ch_caja": ch_c,
                 "Modo": modo_def, "Touring": asignar_rack(s["side"], ch_req), "Cable": cable
             })
-        return sistemas, pd.DataFrame(filas)
+        return sistemas, pd.DataFrame(filas), ff_meta
+
+    bloques_point = [b for b in csv_info["bloques"] if b["tipo"] == "point"]
+    if bloques_point:
+        b_ff = bloques_point[0]
+        mods = "/".join(dict.fromkeys(c["modelo"] for c in b_ff["cajas"]))
+        ff_meta = {"nombre": b_ff["bloque"], "modelo": mods, "ch_caja": b_ff["cajas"][0]["ch"]}
 
     ch_fijos = sum(c["cantidad"] * c["ch"] for b in csv_info["bloques"] for c in b["cajas"] if not c["linkable"])
     ch_linkables_ap = sum(c["cantidad"] * c["ch"] for b in csv_info["bloques"] for c in b["cajas"] if c["linkable"])
@@ -394,7 +417,7 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
         bloques_por_tipo[b["tipo"]].append(b)
 
     filas = []
-    for tipo in ("array", "sub", "point"):
+    for tipo in ("array", "sub"):
         blqs = bloques_por_tipo.get(tipo, [])
         for lado in ("L", "R"):
             dxf_lado = sorted(
@@ -430,10 +453,8 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
 
                     if tipo == "array" and not g["es_sub"]:
                         cable_sug = "LK25 (12 ch)" if ch_req > 4 else "NLT8 (4 ch)"
-                    elif g["es_sub"]:
-                        cable_sug = "NLT8 (4 ch)" if tipo == "array" else "NLT8 + BO 2xNLT4 (4 ch)"
                     else:
-                        cable_sug = "NLT4 (2 ch)" if ch_req <= 2 else "NLT8 + BO 2xNLT4 (4 ch)"
+                        cable_sug = "NLT8 (4 ch)" if tipo == "array" else "NLT8 + BO 2xNLT4 (4 ch)"
 
                     filas.append({
                         "Sistema": nom_sistema,
@@ -445,7 +466,7 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
                         "Cable": cable_sug
                     })
 
-    return sistemas, pd.DataFrame(filas)
+    return sistemas, pd.DataFrame(filas), ff_meta
 
 
 # ==========================================
@@ -455,7 +476,7 @@ with st.sidebar:
     st.header("📂 1. Archivos ArrayCalc")
     archivo_dxf = st.file_uploader("Geometría (.dxf)", type=["dxf"])
     archivo_csv = st.file_uploader("PartsList / PartsDetailed (.csv)", type=["csv"])
-    separar_suelo = st.checkbox("Separar cada caja de suelo", value=False)
+    separar_suelo = st.checkbox("Separar cada sub de suelo", value=False)
 
     st.markdown("---")
     st.header("🎭 2. Escenario")
@@ -478,11 +499,12 @@ if archivo_dxf is None:
     sistemas_base = []
     racks_list = []
     tiradas_3d = []
+    ff_payload = None
 else:
     csv_name = archivo_csv.name if archivo_csv is not None else "NOCSV"
     combo_id = f"{archivo_dxf.name}__{csv_name}__{separar_suelo}"
 
-    mallas_dxf, sistemas_raw = parsear_dxf_arraycalc(
+    mallas_dxf, sistemas_raw, ff_boxes = parsear_dxf_arraycalc(
         archivo_dxf.getvalue().decode("utf-8", errors="replace"),
         separar_suelo=separar_suelo
     )
@@ -490,26 +512,29 @@ else:
 
     if st.session_state.get("combo_id") != combo_id:
         etapas_ini = csv_info["etapas_total"] if csv_info else 12
-        st.session_state.df_touring_v3 = generar_touring_desde_csv(etapas_ini)
-        sistemas_nombrados, df_tir_ini = cruzar_dxf_y_csv(sistemas_raw, csv_info, st.session_state.df_touring_v3)
-        st.session_state.sistemas_v3 = sistemas_nombrados
-        st.session_state.df_tiradas_v3 = df_tir_ini
+        st.session_state.df_touring_v4 = generar_touring_desde_csv(etapas_ini)
+        sistemas_nombrados, df_tir_ini, ff_meta = cruzar_dxf_y_csv(sistemas_raw, csv_info, st.session_state.df_touring_v4)
+        st.session_state.sistemas_v4 = sistemas_nombrados
+        st.session_state.df_tiradas_v4 = df_tir_ini
+        st.session_state.ff_meta_v4 = ff_meta
         st.session_state.combo_id = combo_id
 
-    sistemas_base = st.session_state.sistemas_v3
+    sistemas_base = st.session_state.sistemas_v4
     sistemas_dict = {s["name"]: s for s in sistemas_base}
     nombres_sistemas = list(sistemas_dict.keys())
+    ff_meta = st.session_state.ff_meta_v4
 
     if csv_info is not None:
         et_txt = " + ".join(f"{v}× {k}" for k, v in csv_info["etapas_detalle"].items())
-        st.info(f"📦 **CSV:** {et_txt} → **{csv_info['etapas_total']} etapas ({csv_info['etapas_total']*4} ch)** · GSL, SL-SUB y KSL-SUB fijados a 1 caja/vía (XSL-SUB, KSL y XSL sí linkables).")
+        ff_txt = f" · Frontfill: **{len(ff_boxes)}× {ff_meta['modelo']}**" if ff_boxes else ""
+        st.info(f"📦 **CSV:** {et_txt} → **{csv_info['etapas_total']} etapas ({csv_info['etapas_total']*4} ch)**{ff_txt}")
 
-    with st.expander("🎛️ Ajustar Touring Racks, Modo (AP / Link ×2) y Cables", expanded=False):
+    with st.expander("🎛️ Ajustar Touring Racks, Patch de Arrays/Subs y Gestión de Frontfill", expanded=False):
         c_rk, c_pt = st.columns([0.9, 1.8])
         with c_rk:
             st.caption("**Touring Racks**:")
             df_touring_edit = st.data_editor(
-                st.session_state.df_touring_v3,
+                st.session_state.df_touring_v4,
                 num_rows="dynamic",
                 use_container_width=True,
                 key=f"ed_rk_{combo_id}",
@@ -535,9 +560,9 @@ else:
         nombres_racks = [r["name"] for r in racks_list] if racks_list else ["Touring L1"]
 
         with c_pt:
-            st.caption("**Patch de Tiradas** (KSL, XSL y XSL-SUB pueden ir en AP o Link ×2; GSL, SL-SUB y KSL-SUB siempre van a 1 caja/vía):")
+            st.caption("**Arrays y Subs** (KSL, XSL y XSL-SUB linkables; GSL, SL-SUB y KSL-SUB fijos a 1 caja/vía):")
             df_tiradas_edit = st.data_editor(
-                st.session_state.df_tiradas_v3,
+                st.session_state.df_tiradas_v4,
                 num_rows="dynamic",
                 use_container_width=True,
                 key=f"ed_tir_{combo_id}",
@@ -551,6 +576,24 @@ else:
                     "Cable": st.column_config.SelectboxColumn("Cable", options=list(CAPACIDAD_CABLE.keys()), required=True),
                 }
             )
+
+        ff_payload = None
+        if ff_boxes:
+            st.markdown("---")
+            n_ff = len(ff_boxes)
+            st.caption(f"**🔊 Gestión de Frontfill ({n_ff}× {ff_meta['modelo']} detectados de L a R):**")
+            f1, f2, f3 = st.columns([1.4, 1.0, 1.2])
+            modos_ff = ["Cajetines NL8 (In/Thru + 4×NLT4)", "Directo + Link NLT4 (Simétrico)"]
+            idx_modo_def = 0 if n_ff > 2 else 1
+            ff_modo = f1.selectbox("Topología Frontfill", modos_ff, index=idx_modo_def, key=f"ff_modo_{combo_id}")
+            racks_l_noms = [r["name"] for r in racks_list if r["pos"][1] < 0]
+            rack_ff_def = racks_l_noms[-1] if racks_l_noms else nombres_racks[0]
+            ff_rack = f2.selectbox("Touring origen Frontfill", nombres_racks, index=nombres_racks.index(rack_ff_def), key=f"ff_rk_{combo_id}")
+            ff_pares_txt = ", ".join(
+                f"Ch{k+1}: {k+1}-{n_ff-k}" if (k + 1) != (n_ff - k) else f"Ch{k+1}: {k+1}"
+                for k in range(math.ceil(n_ff / 2))
+            )
+            f3.markdown(f"**Emparejamiento simétrico:**\n`{ff_pares_txt}`")
 
     canales_por_rack = defaultdict(int)
     tiradas_3d = []
@@ -570,7 +613,6 @@ else:
         cajas = int(cajas)
         ch_c = int(ch_c)
 
-        # Regla estricta: GSL, SL-SUB y KSL-SUB nunca van linkados; XSL-SUB sí puede ir linkado
         if es_material_no_linkable(mat):
             modo_real = "1 caja/vía (Fijo)"
             canales_req = cajas * ch_c
@@ -597,6 +639,46 @@ else:
             "color": COLOR_CABLE.get(cable, "#ffffff"),
         })
 
+    if ff_boxes:
+        n_ff = len(ff_boxes)
+        ff_ch_req = math.ceil(n_ff / 2) * int(ff_meta.get("ch_caja", 1))
+        canales_por_rack[ff_rack] += ff_ch_req
+
+        mitad = math.ceil(n_ff / 2)
+        cajas_l = ff_boxes[:mitad]
+        cajas_r = ff_boxes[mitad:]
+
+        def calc_pos_cajetin(grupo, fallback_y):
+            if not grupo:
+                return [-1.0, fallback_y, 0.0]
+            xs = [b["pos"][0] for b in grupo]
+            ys = [b["pos"][1] for b in grupo]
+            return [round(min(xs) - 1.2, 2), round(float(np.mean(ys)), 2), 0.0]
+
+        rk_obj = next((r for r in racks_list if r["name"] == ff_rack), racks_list[0])
+        origen_en_r = rk_obj["pos"][1] > 0
+
+        if origen_en_r and cajas_r:
+            caj1_pos = calc_pos_cajetin(cajas_r, 4.0)
+            caj2_pos = calc_pos_cajetin(cajas_l, -4.0)
+            caj1_side, caj2_side = "R", "L"
+        else:
+            caj1_pos = calc_pos_cajetin(cajas_l, -4.0)
+            caj2_pos = calc_pos_cajetin(cajas_r, 4.0)
+            caj1_side, caj2_side = "L", "R"
+
+        ff_payload = {
+            "enabled": True,
+            "mode": "cajetines" if "Cajetines" in ff_modo else "directo",
+            "rack": ff_rack,
+            "modelo": ff_meta["modelo"],
+            "channels": ff_ch_req,
+            "boxes": ff_boxes,
+            "caj1": {"name": f"Cajetín FF1 ({caj1_side})", "pos": caj1_pos, "side": caj1_side},
+            "caj2": {"name": f"Cajetín FF2 ({caj2_side})", "pos": caj2_pos, "side": caj2_side},
+            "trunksCount": math.ceil(ff_ch_req / 4),
+        }
+
     sobrecargas = []
     total_usados, total_cap = 0, 0
     for rk in racks_list:
@@ -613,7 +695,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (TABLA PLEGABLE)
+# 5. VISOR 3D CENTRALIZADO (CON CAJETINES FF ARRASTRABLES)
 # ==========================================
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -624,10 +706,11 @@ payload = {
     "racks": racks_list,
     "picks": [],
     "systems": sistemas_base,
-    "runs": tiradas_3d
+    "runs": tiradas_3d,
+    "frontfill": ff_payload
 }
 payload_json = json.dumps(payload)
-hay_datos_js = "true" if len(tiradas_3d) > 0 else "false"
+hay_datos_js = "true" if (len(tiradas_3d) > 0 or ff_payload is not None) else "false"
 
 html_threejs = f"""
 <!DOCTYPE html>
@@ -644,10 +727,10 @@ html_threejs = f"""
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 390px; line-height: 1.45; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 420px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
-  #hud-selected {{ bottom: 12px; left: 12px; width: 320px; display: none; line-height: 1.5; }}
-  #hud-table {{ bottom: 12px; right: 12px; max-width: 630px; }}
+  #hud-selected {{ bottom: 12px; left: 12px; width: 330px; display: none; line-height: 1.5; }}
+  #hud-table {{ bottom: 12px; right: 12px; max-width: 650px; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
     border-radius: 5px; padding: 5px 9px; cursor: pointer; font-size: 11px; font-weight: 600;
@@ -682,9 +765,9 @@ html_threejs = f"""
 <div id="container">
   <div id="hud-help" class="hud">
     <b>Trabajo en 3D:</b><br>
-    • <b>Clic en un cable</b> (o en la tabla) → crear <span style="color:#f1c40f;">Motor Pick</span>, unir a uno existente o volver a plomo.<br>
-    • <b>Clic en un <span style="color:#ff5c5c;">Touring</span> o <span style="color:#f1c40f;">Pick</span></b> → arrastrar con las flechas.<br>
-    • <b>Leyenda:</b>
+    • <b>Clic en un cable</b> → crear <span style="color:#f1c40f;">Motor Pick</span>, unir a uno existente o volver a plomo.<br>
+    • <b>Clic en <span style="color:#ff5c5c;">Touring</span>, <span style="color:#f1c40f;">Pick</span> o <span style="color:#22d3ee;">Cajetín FF</span></b> → arrastrar con las flechas.<br>
+    • <b>Cables:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
       <span style="color:#fb923c;">■ NLT8</span> &nbsp;
       <span style="color:#4ade80;">■ NLT8+BO</span> &nbsp;
@@ -709,7 +792,7 @@ html_threejs = f"""
     <div id="hud-table-body" style="display:none; max-height: 230px; overflow-y: auto; margin-top: 6px;">
       <table>
         <thead>
-          <tr><th>Sistema</th><th>Material</th><th>Desembarco</th><th>Touring</th><th>Real</th><th>Carga</th></tr>
+          <tr><th>Sistema</th><th>Material / Par</th><th>Desembarco</th><th>Origen</th><th>Real</th><th>Carga</th></tr>
         </thead>
         <tbody id="cable-tbody"></tbody>
       </table>
@@ -795,6 +878,7 @@ DATA.meshes.forEach((m) => {{
 const draggableMeshes = [];
 const rackObjects = {{}};
 const pickObjects = {{}};
+const cajetinObjects = {{}};
 let pickCounter = 1;
 let selectedRunEntry = null;
 
@@ -822,7 +906,7 @@ DATA.racks.forEach((rk) => {{
   rackObjects[rk.name] = group;
 }});
 
-// --- 4. CREACIÓN DINÁMICA DE MOTORES CABLE PICK ---
+// --- 4. CREACIÓN DE MOTORES PICK ---
 function createPickMesh(name, posThree) {{
   const pickGroup = new THREE.Group();
   pickGroup.position.copy(posThree);
@@ -838,20 +922,50 @@ function createPickMesh(name, posThree) {{
   return pickGroup;
 }}
 
-// --- 5. ORÍGENES DE SISTEMAS ---
+// --- 5. CAJETINES NL8 DE FRONTFILL (ARRASTRABLES EN CIAN) ---
+const ffLines = [];
+let ffReportRows = [];
+
+function createCajetinMesh(name, posArr) {{
+  const grp = new THREE.Group();
+  grp.position.copy(acToThree(posArr));
+  const geo = new THREE.BoxGeometry(0.45, 0.25, 0.35);
+  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({{ color: 0x06b6d4, emissive: 0x083344, roughness: 0.35 }}));
+  mesh.position.y = 0.125;
+  mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({{ color: 0xffffff }})));
+  grp.add(mesh);
+  grp.userData = {{ type: 'cajetin', name: name }};
+  mesh.userData = {{ parentGroup: grp }};
+  scene.add(grp);
+  draggableMeshes.push(mesh);
+  cajetinObjects[name] = grp;
+  return grp;
+}}
+
+if (DATA.frontfill && DATA.frontfill.enabled) {{
+  const ff = DATA.frontfill;
+  ff.boxes.forEach((b) => {{
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 10), new THREE.MeshBasicMaterial({{ color: 0x22c55e }}));
+    dot.position.copy(acToThree(b.pos));
+    scene.add(dot);
+  }});
+  if (ff.mode === 'cajetines') {{
+    createCajetinMesh(ff.caj1.name, ff.caj1.pos);
+    if (ff.boxes.length > 1) createCajetinMesh(ff.caj2.name, ff.caj2.pos);
+  }}
+}}
+
+// --- 6. ORÍGENES DE ARRAYS / SUBS ---
 const sysOrigins = {{}};
 DATA.systems.forEach((sys) => {{
   const origin3 = acToThree(sys.origin);
   sysOrigins[sys.name] = origin3;
-  const origDot = new THREE.Mesh(
-    new THREE.SphereGeometry(0.16, 12, 12),
-    new THREE.MeshBasicMaterial({{ color: sys.color }})
-  );
+  const origDot = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 12), new THREE.MeshBasicMaterial({{ color: sys.color }}));
   origDot.position.copy(origin3);
   scene.add(origDot);
 }});
 
-// --- 6. TIRADAS DE CABLE CLICABLES ---
+// --- 7. TIRADAS DE ARRAYS / SUBS ---
 const runEntries = [];
 const cableLines = [];
 
@@ -866,9 +980,153 @@ DATA.runs.forEach((run, i) => {{
 }});
 
 function redondearManguera(m) {{
-  const est = [5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 75, 100];
+  const est = [3, 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 75, 100];
   for (const e of est) if (m <= e) return `${{e}}m`;
   return `${{Math.ceil(m / 10) * 10}}m`;
+}}
+
+function rutaOrtogonalSuelo(pA, pB, ySuelo = 0.06) {{
+  return [
+    new THREE.Vector3(pA.x, Math.max(ySuelo, pA.y), pA.z),
+    new THREE.Vector3(pA.x, ySuelo, pA.z),
+    new THREE.Vector3(pB.x, ySuelo, pA.z),
+    new THREE.Vector3(pB.x, ySuelo, pB.z),
+    new THREE.Vector3(pB.x, Math.max(ySuelo, pB.y), pB.z),
+  ];
+}}
+
+function medirPuntos(pts) {{
+  let d = 0;
+  for (let i = 0; i < pts.length - 1; i++) d += pts[i].distanceTo(pts[i + 1]);
+  return d;
+}}
+
+function dibujarLineaFF(pts, colorHex) {{
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({{ color: colorHex }})
+  );
+  scene.add(line);
+  ffLines.push(line);
+}}
+
+function actualizarFrontfill(tbody) {{
+  ffLines.forEach(l => {{ scene.remove(l); l.geometry.dispose(); }});
+  ffLines.length = 0;
+  ffReportRows = [];
+
+  const ff = DATA.frontfill;
+  if (!ff || !ff.enabled || !ff.boxes.length) return;
+  const rkGrp = rackObjects[ff.rack];
+  if (!rkGrp) return;
+
+  const rPos = rkGrp.position.clone();
+  rPos.y = Math.max(0.5, rPos.y + 0.5);
+  const n = ff.boxes.length;
+  const mitad = Math.ceil(n / 2);
+
+  if (ff.mode === 'cajetines' && n > 1) {{
+    const c1Grp = cajetinObjects[ff.caj1.name];
+    const c2Grp = cajetinObjects[ff.caj2.name];
+    if (!c1Grp || !c2Grp) return;
+
+    const pC1 = c1Grp.position.clone(); pC1.y = Math.max(0.15, pC1.y);
+    const pC2 = c2Grp.position.clone(); pC2.y = Math.max(0.15, pC2.y);
+
+    // 1) Troncal NL8: Touring -> Cajetín 1
+    const ptsT1 = rutaOrtogonalSuelo(rPos, pC1, 0.08);
+    dibujarLineaFF(ptsT1, '#fb923c');
+    const dT1 = medirPuntos(ptsT1);
+    const totT1 = dT1 + DATA.margenCoca;
+    const tiroT1 = redondearManguera(totT1);
+    ffReportRows.push({{
+      sys: 'Frontfill (Troncal 1)', mat: `${{ff.trunksCount}}× NL8 a Cajetín 1`, modo: 'Cajetín NL8',
+      des: ff.caj1.name, rack: ff.rack, ch: ff.channels, cable: 'NL8', count: ff.trunksCount,
+      dist: dT1, total: totT1, tiro: tiroT1, bo: 0, color: '#fb923c'
+    }});
+
+    // 2) Troncal NL8 Link: Cajetín 1 -> Cajetín 2
+    const ptsT2 = rutaOrtogonalSuelo(pC1, pC2, 0.08);
+    dibujarLineaFF(ptsT2, '#fb923c');
+    const dT2 = medirPuntos(ptsT2);
+    const totT2 = dT2 + 2.0;
+    const tiroT2 = redondearManguera(totT2);
+    ffReportRows.push({{
+      sys: 'Frontfill (Link Cajetines)', mat: 'NL8 Thru Caj1 → Caj2', modo: 'Cajetín NL8',
+      des: ff.caj2.name, rack: ff.caj1.name, ch: ff.channels, cable: 'NL8', count: ff.trunksCount,
+      dist: dT2, total: totT2, tiro: tiroT2, bo: 0, color: '#fb923c'
+    }});
+
+    // 3) Latiguillos NLT4 desde cada cajetín a sus cajas cercanas (simetría 1-N, 2-(N-1)...)
+    const cajL = ff.caj1.side === 'L' ? {{ name: ff.caj1.name, pos: pC1 }} : {{ name: ff.caj2.name, pos: pC2 }};
+    const cajR = ff.caj1.side === 'R' ? {{ name: ff.caj1.name, pos: pC1 }} : {{ name: ff.caj2.name, pos: pC2 }};
+
+    ff.boxes.forEach((b, idx) => {{
+      const esL = idx < mitad;
+      const caj = esL ? cajL : cajR;
+      const bPos = acToThree(b.pos);
+      const ptsB = rutaOrtogonalSuelo(caj.pos, bPos, 0.05);
+      dibujarLineaFF(ptsB, '#e879f9');
+
+      const dB = medirPuntos(ptsB);
+      const totB = dB + 1.5;
+      const tiroB = redondearManguera(totB);
+      const chNum = esL ? (idx + 1) : (n - idx);
+      const parTxt = (n - idx) !== (idx + 1) ? `Ch${{chNum}} (${{Math.min(idx+1, n-idx)}}-${{Math.max(idx+1, n-idx)}})` : `Ch${{chNum}} (Centro)`;
+
+      ffReportRows.push({{
+        sys: `FF ${{b.label}}`, mat: `${{ff.modelo}} · ${{parTxt}}`, modo: 'Simétrico',
+        des: caj.name, rack: caj.name, ch: 1, cable: 'NLT4', count: 1,
+        dist: dB, total: totB, tiro: tiroB, bo: 0, color: '#e879f9'
+      }});
+    }});
+  }} else {{
+    // Modo Directo + Link NLT4 simétrico (ideal para 1-2 cajas o escenarios estrechos)
+    for (let k = 0; k < mitad; k++) {{
+      const bA = ff.boxes[k];
+      const idxB = n - 1 - k;
+      const bB = idxB !== k ? ff.boxes[idxB] : null;
+      const posA = acToThree(bA.pos);
+
+      const pts1 = rutaOrtogonalSuelo(rPos, posA, 0.06);
+      dibujarLineaFF(pts1, '#e879f9');
+      const d1 = medirPuntos(pts1);
+      const tot1 = d1 + DATA.margenCoca;
+      const tiro1 = redondearManguera(tot1);
+      ffReportRows.push({{
+        sys: `FF ${{bA.label}}`, mat: `${{ff.modelo}} · Ch${{k+1}}`, modo: 'Directo NLT4',
+        des: 'A plomo', rack: ff.rack, ch: 1, cable: 'NLT4', count: 1,
+        dist: d1, total: tot1, tiro: tiro1, bo: 0, color: '#e879f9'
+      }});
+
+      if (bB) {{
+        const posB = acToThree(bB.pos);
+        const pts2 = rutaOrtogonalSuelo(posA, posB, 0.05);
+        dibujarLineaFF(pts2, '#e879f9');
+        const d2 = medirPuntos(pts2);
+        const tot2 = d2 + 1.5;
+        const tiro2 = redondearManguera(tot2);
+        ffReportRows.push({{
+          sys: `FF Link ${{bA.label}}→${{bB.label}}`, mat: `Link simétrico Ch${{k+1}}`, modo: 'Link NLT4',
+          des: bA.label, rack: bA.label, ch: 0, cable: 'NLT4', count: 1,
+          dist: d2, total: tot2, tiro: tiro2, bo: 0, color: '#e879f9'
+        }});
+      }}
+    }}
+  }}
+
+  ffReportRows.forEach(r => {{
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><span style="color:${{r.color}}">●</span> ${{r.sys}}</td>
+      <td>${{r.mat}}</td>
+      <td>${{r.des}}</td>
+      <td>${{r.rack}}</td>
+      <td>${{r.dist.toFixed(1)}}m</td>
+      <td><span class="badge">${{r.count}}× ${{r.cable}} ${{r.tiro}}</span></td>
+    `;
+    tbody.appendChild(tr);
+  }});
 }}
 
 function updateCablesAndTable() {{
@@ -910,8 +1168,7 @@ function updateCablesAndTable() {{
 
     line.geometry.setFromPoints(pts);
 
-    let dist = 0;
-    for (let i = 0; i < pts.length - 1; i++) dist += pts[i].distanceTo(pts[i + 1]);
+    const dist = medirPuntos(pts);
     const total = dist + DATA.margenCoca;
     const tiro = redondearManguera(total);
     entry.lastDist = dist;
@@ -936,6 +1193,7 @@ function updateCablesAndTable() {{
     tbody.appendChild(tr);
   }});
 
+  actualizarFrontfill(tbody);
   updateSelectedHUD();
 }}
 
@@ -1017,6 +1275,13 @@ function updateSelectedHUD() {{
         <b>🎛️ ${{obj.userData.name}}</b> (${{obj.userData.amps}} etapas · ${{obj.userData.used}}/${{obj.userData.cap}} ch)<br>
         <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
       `;
+    }} else if (obj.userData.type === 'cajetin') {{
+      box.style.display = 'block';
+      box.innerHTML = `
+        <b>📦 ${{obj.userData.name}}</b> (NL8 In/Thru → 4× NLT4)<br>
+        <span style="color:#9fb3c8;">Arrastra para ajustar los tiros de Frontfill.</span><br>
+        <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
+      `;
     }} else if (obj.userData.type === 'pick') {{
       const conectados = [...new Set(runEntries.filter(e => e.run.desembarco === obj.userData.name).map(e => e.run.system))].join(', ') || 'Ninguno';
       box.style.display = 'block';
@@ -1064,7 +1329,7 @@ function updateSelectedHUD() {{
 window.exportReportCSV = () => {{
   const lines = [];
   lines.push('=== DETALLE DE TIRADAS ===');
-  lines.push('Sistema;Material;Modo;Desembarco;Touring Rack;Canales;Tipo Cable;Cantidad;Real (m);Con Coca (m);Tiro Estandar;Breakouts 2xNLT4');
+  lines.push('Sistema;Material;Modo;Desembarco;Origen;Canales;Tipo Cable;Cantidad;Real (m);Con Coca (m);Tiro Estandar;Breakouts 2xNLT4');
 
   const resumenCarga = {{}};
   let totalBO = 0;
@@ -1083,11 +1348,23 @@ window.exportReportCSV = () => {{
     totalBO += r.breakouts;
   }});
 
+  ffReportRows.forEach(r => {{
+    lines.push([
+      r.sys, r.mat, r.modo, r.des, r.rack, r.ch,
+      r.cable, r.count, r.dist.toFixed(1), r.total.toFixed(1),
+      r.tiro, r.bo
+    ].join(';'));
+    const key = `${{r.cable}} - ${{r.tiro}}`;
+    resumenCarga[key] = (resumenCarga[key] || 0) + r.count;
+  }});
+
   lines.push('');
   lines.push('=== RESUMEN DE CARGA ===');
   lines.push('Material;Cantidad');
   Object.keys(resumenCarga).sort().forEach(k => lines.push(`${{k}};${{resumenCarga[k]}}`));
   if (totalBO > 0) lines.push(`Breakout NLT8 a 2xNLT4;${{totalBO}}`);
+  const nCajetines = Object.keys(cajetinObjects).length;
+  if (nCajetines > 0) lines.push(`Cajetín NL8 (In/Thru -> 4xNLT4);${{nCajetines * (DATA.frontfill?.trunksCount || 1)}}`);
   const nPicks = Object.keys(pickObjects).length;
   if (nPicks > 0) lines.push(`Motores Cable Pick;${{nPicks}}`);
 
@@ -1097,6 +1374,10 @@ window.exportReportCSV = () => {{
   Object.entries(rackObjects).forEach(([name, grp]) => {{
     const ac = threeToAc(grp.position);
     lines.push(`${{name}};Touring Rack;${{ac[0].toFixed(2)}};${{ac[1].toFixed(2)}};${{ac[2].toFixed(2)}}`);
+  }});
+  Object.entries(cajetinObjects).forEach(([name, grp]) => {{
+    const ac = threeToAc(grp.position);
+    lines.push(`${{name}};Cajetín FF NL8;${{ac[0].toFixed(2)}};${{ac[1].toFixed(2)}};${{ac[2].toFixed(2)}}`);
   }});
   Object.entries(pickObjects).forEach(([name, grp]) => {{
     const ac = threeToAc(grp.position);
