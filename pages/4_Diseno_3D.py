@@ -707,7 +707,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (+ CABLEADO DE MOTORES SOCAPEX / CEE16A ROJO)
+# 5. VISOR 3D CENTRALIZADO (CON GESTOR DE CAPAS + PRESETS)
 # ==========================================
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -741,8 +741,9 @@ html_threejs = f"""
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 500px; line-height: 1.45; }}
-  #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: 540px; justify-content: flex-end; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 490px; line-height: 1.45; }}
+  #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: 560px; justify-content: flex-end; }}
+  #hud-layers {{ top: 58px; right: 12px; width: 255px; display: none; z-index: 20; line-height: 1.5; }}
   #hud-selected {{ bottom: 12px; left: 12px; width: 395px; max-height: 520px; overflow-y: auto; display: none; line-height: 1.45; }}
   #hud-table {{ bottom: 12px; right: 12px; max-width: 660px; }}
   button {{
@@ -754,8 +755,8 @@ html_threejs = f"""
   button.primary:hover {{ background: #0369a1; }}
   button.truss-btn {{ background: #6d28d9; border-color: #a78bfa; }}
   button.truss-btn:hover {{ background: #5b21b6; }}
-  button.motor-btn {{ background: #b45309; border-color: #f59e0b; }}
-  button.motor-btn:hover {{ background: #92400e; }}
+  button.layer-btn {{ background: #0f766e; border-color: #2dd4bf; }}
+  button.layer-btn:hover {{ background: #115e59; }}
   button.active {{ background: #0ea5e9; border-color: #7dd3fc; }}
   button.success {{ background: #15803d; border-color: #4ade80; }}
   button.success:hover {{ background: #166534; }}
@@ -763,6 +764,8 @@ html_threejs = f"""
   button.danger:hover {{ background: #7f1d1d; }}
   .btn-row {{ display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; align-items: center; }}
   .ctrl-row {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 6px; padding-top: 5px; border-top: 1px solid rgba(255,255,255,0.08); }}
+  .layer-item {{ display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; user-select: none; font-size: 12px; }}
+  .layer-item input {{ accent-color: #2dd4bf; cursor: pointer; width: 14px; height: 14px; }}
   .pill {{ display: inline-block; padding: 1px 6px; border-radius: 4px; background: #334155; font-size: 11px; font-weight: 600; }}
   .warn-txt {{ color: #fbbf24; font-weight: 600; font-size: 11px; }}
   select {{
@@ -788,8 +791,8 @@ html_threejs = f"""
 <div id="container">
   <div id="hud-help" class="hud">
     <b>Trabajo en 3D:</b><br>
-    • <b>Clic en un cable</b> → crear/encadenar <span style="color:#c4b5fd;">Trusses</span>, <span style="color:#f1c40f;">Pick</span> o cambiar 1/2 motores del array.<br>
-    • <b>Clic en <span style="color:#eab308;">Control Motores</span> o <span style="color:#f97316;">Breakout Soca</span></b> → modo Socapex (4 mot) / Directo CEE16A y mover.<br>
+    • <b>Clic en un cable</b> → crear/encadenar <span style="color:#c4b5fd;">Trusses</span>, <span style="color:#f1c40f;">Pick</span> o cambiar 1/2 motores.<br>
+    • <b>Clic en <span style="color:#eab308;">Control Motores</span> o <span style="color:#f97316;">Breakout Soca</span></b> → modo Socapex / Directo CEE16A.<br>
     • <b>Audio:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
       <span style="color:#fb923c;">■ NLT8</span> &nbsp;
@@ -806,8 +809,32 @@ html_threejs = f"""
     <button onclick="setView('top')">Planta</button>
     <button onclick="setView('side')">Lateral</button>
     <button onclick="toggleWireframe()">Cajas: Sólido/CAD</button>
-    <button class="motor-btn" id="btn-toggle-motores" onclick="toggleCablesMotores()">⛓️ Motores: ON</button>
+    <button class="layer-btn" id="btn-capas" onclick="toggleLayersMenu()">👁️ Capas</button>
     <button class="success" id="btn-export" onclick="exportReportCSV()">📥 Descargar Report (CSV)</button>
+  </div>
+
+  <div id="hud-layers" class="hud">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+      <b>👁️ Capas visibles</b>
+      <button onclick="toggleLayersMenu()" style="padding:2px 6px;">✕</button>
+    </div>
+    <label class="layer-item"><input type="checkbox" id="lyr-sistema" checked onchange="setLayer('sistema', this.checked)"> 🔊 Sistema (Cajas DXF)</label>
+    <label class="layer-item"><input type="checkbox" id="lyr-audio" checked onchange="setLayer('audio', this.checked)"> 🔌 Cableado Audio + FF</label>
+    <label class="layer-item"><input type="checkbox" id="lyr-racks" checked onchange="setLayer('racks', this.checked)"> 🎛️ Touring Racks</label>
+    <label class="layer-item"><input type="checkbox" id="lyr-trusses" checked onchange="setLayer('trusses', this.checked)"> 🏗️ Trusses y Picks</label>
+    <label class="layer-item"><input type="checkbox" id="lyr-motores" checked onchange="setLayer('motores', this.checked)"> ⛓️ Motores y Socapex</label>
+    <label class="layer-item"><input type="checkbox" id="lyr-escenario" checked onchange="setLayer('escenario', this.checked)"> 🎭 Escenario</label>
+
+    <div class="ctrl-row" style="flex-direction:column; align-items:stretch; gap:4px; margin-top:8px;">
+      <span style="color:#9fb3c8; font-size:11px;">Vistas rápidas:</span>
+      <div class="btn-row" style="margin-top:2px;">
+        <button onclick="applyLayerPreset('todo')">Todo</button>
+        <button onclick="applyLayerPreset('sistema')">Solo Sistema</button>
+        <button onclick="applyLayerPreset('audio')">Sist + Audio</button>
+        <button onclick="applyLayerPreset('rigging')">Trusses / Rigging</button>
+        <button onclick="applyLayerPreset('cables')">Solo Cableado</button>
+      </div>
+    </div>
   </div>
 
   <div id="hud-selected" class="hud"></div>
@@ -839,7 +866,7 @@ const HAY_DATOS = {hay_datos_js};
 if (!HAY_DATOS) {{
   document.getElementById('hud-help').innerHTML = '<b>Escenario vacío</b><br>Sube un archivo <b>.dxf</b> (y su <b>.csv</b>) en la barra lateral izquierda para cargar el diseño.';
   document.getElementById('btn-export').style.display = 'none';
-  document.getElementById('btn-toggle-motores').style.display = 'none';
+  document.getElementById('btn-capas').style.display = 'none';
 }} else {{
   document.getElementById('hud-table').style.display = 'block';
 }}
@@ -877,6 +904,17 @@ transform.setSize(0.85);
 scene.add(transform);
 transform.addEventListener('dragging-changed', (e) => {{ orbit.enabled = !e.value; }});
 
+// --- ESTADO DE CAPAS ---
+const LAYERS = {{
+  sistema: true,
+  audio: true,
+  racks: true,
+  trusses: true,
+  motores: true,
+  escenario: true
+}};
+let solidVisible = true;
+
 // --- 1. ESCENARIO ---
 const stg = DATA.stage;
 const stageGeo = new THREE.BoxGeometry(stg.anchoY, stg.altoZ, stg.fondoX);
@@ -887,6 +925,7 @@ stageMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(stageGeo), new THRE
 
 // --- 2. MALLAS DXF ---
 const dxfSolidMeshes = [];
+const dxfEdgeMeshes = [];
 DATA.meshes.forEach((m) => {{
   const triPos = [];
   for (let i = 0; i < m.triangles.length; i += 3) triPos.push(m.triangles[i + 1], m.triangles[i + 2], m.triangles[i]);
@@ -901,7 +940,9 @@ DATA.meshes.forEach((m) => {{
   for (let i = 0; i < m.edges.length; i += 3) edgePos.push(m.edges[i + 1], m.edges[i + 2], m.edges[i]);
   const eGeo = new THREE.BufferGeometry();
   eGeo.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3));
-  scene.add(new THREE.LineSegments(eGeo, new THREE.LineBasicMaterial({{ color: 0x0b0e14, transparent: true, opacity: 0.85 }})));
+  const edgeLine = new THREE.LineSegments(eGeo, new THREE.LineBasicMaterial({{ color: 0x0b0e14, transparent: true, opacity: 0.85 }}));
+  scene.add(edgeLine);
+  dxfEdgeMeshes.push(edgeLine);
 }});
 
 const draggableMeshes = [];
@@ -911,10 +952,11 @@ const socaBreakoutObjects = {{}};
 const pickObjects = {{}};
 const trussObjects = {{}};
 const cajetinObjects = {{}};
+const sysOriginDots = [];
+const ffBoxDots = [];
 let pickCounter = 1;
 let trussCounter = 1;
 let selectedRunEntry = null;
-let showMotorCables = true;
 
 // --- 3. TOURING RACKS ---
 DATA.racks.forEach((rk) => {{
@@ -981,6 +1023,7 @@ function createPickMesh(name, posThree) {{
   const pickMesh = new THREE.Mesh(pickGeo, new THREE.MeshStandardMaterial({{ color: 0xf1c40f, emissive: 0x554400 }}));
   pickMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(pickGeo), new THREE.LineBasicMaterial({{ color: 0x000000 }})));
   pickGroup.add(pickMesh);
+  pickGroup.visible = LAYERS.trusses;
   pickGroup.userData = {{ type: 'pick', name: name, hitMesh: pickMesh }};
   pickMesh.userData = {{ parentGroup: pickGroup }};
   scene.add(pickGroup);
@@ -989,7 +1032,7 @@ function createPickMesh(name, posThree) {{
   return pickGroup;
 }}
 
-// --- 5. TRUSSES MODULARES (ALTURAS INDEPENDIENTES POR MOTOR + GIRO FLUIDO) ---
+// --- 5. TRUSSES MODULARES ---
 function descomponerModulosTruss(metros) {{
   const mods = [4, 3, 2, 1, 0.5];
   let rem = Math.round(Math.max(1.0, metros) * 2);
@@ -1194,6 +1237,7 @@ function createTruss(name, posThree, side, lenA = 6.0, rotDeg = 0) {{
   const grp = new THREE.Group();
   grp.position.copy(posThree);
   grp.rotation.y = THREE.MathUtils.degToRad(rotDeg);
+  grp.visible = LAYERS.trusses;
   grp.userData = {{
     type: 'truss',
     name: name,
@@ -1218,7 +1262,7 @@ function createTruss(name, posThree, side, lenA = 6.0, rotDeg = 0) {{
   return grp;
 }}
 
-// --- 6. CAJETINES NL8 DE FRONTFILL (ARRASTRABLES EN CIAN) ---
+// --- 6. CAJETINES NL8 DE FRONTFILL ---
 const ffLines = [];
 let ffReportRows = [];
 
@@ -1244,6 +1288,7 @@ if (DATA.frontfill && DATA.frontfill.enabled) {{
     const dot = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 10), new THREE.MeshBasicMaterial({{ color: 0x22c55e }}));
     dot.position.copy(acToThree(b.pos));
     scene.add(dot);
+    ffBoxDots.push(dot);
   }});
   if (ff.mode === 'cajetines') {{
     createCajetinMesh(ff.caj1.name, ff.caj1.pos);
@@ -1261,6 +1306,7 @@ DATA.systems.forEach((sys) => {{
   const origDot = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 12), new THREE.MeshBasicMaterial({{ color: sys.color }}));
   origDot.position.copy(origin3);
   scene.add(origDot);
+  sysOriginDots.push(origDot);
 }});
 
 // --- 8. TIRADAS DE ARRAYS / SUBS ---
@@ -1278,6 +1324,67 @@ DATA.runs.forEach((run, i) => {{
   cableLines.push(line);
 }});
 
+// --- GESTOR DE VISIBILIDAD DE CAPAS ---
+function applyLayerVisibility() {{
+  stageMesh.visible = LAYERS.escenario;
+
+  dxfSolidMeshes.forEach(m => m.visible = LAYERS.sistema && solidVisible);
+  dxfEdgeMeshes.forEach(m => m.visible = LAYERS.sistema);
+  sysOriginDots.forEach(d => d.visible = LAYERS.sistema);
+  ffBoxDots.forEach(d => d.visible = LAYERS.sistema);
+
+  Object.values(rackObjects).forEach(g => g.visible = LAYERS.racks);
+
+  cableLines.forEach(l => l.visible = LAYERS.audio);
+  ffLines.forEach(l => l.visible = LAYERS.audio);
+  Object.values(cajetinObjects).forEach(g => g.visible = LAYERS.audio);
+
+  Object.values(trussObjects).forEach(g => g.visible = LAYERS.trusses);
+  Object.values(pickObjects).forEach(g => g.visible = LAYERS.trusses);
+
+  Object.values(motorDistroObjects).forEach(g => g.visible = LAYERS.motores);
+  Object.values(socaBreakoutObjects).forEach(g => g.visible = LAYERS.motores && (g.userData.socaCount > 0));
+  motorCableLines.forEach(l => l.visible = LAYERS.motores);
+  arrayMotorDots.forEach(d => d.visible = LAYERS.motores);
+
+  if (transform.object && !transform.object.visible) {{
+    transform.detach();
+  }}
+  if (!LAYERS.audio && selectedRunEntry) {{
+    selectedRunEntry = null;
+  }}
+
+  Object.keys(LAYERS).forEach(k => {{
+    const chk = document.getElementById(`lyr-${{k}}`);
+    if (chk) chk.checked = LAYERS[k];
+  }});
+}}
+
+window.toggleLayersMenu = () => {{
+  const el = document.getElementById('hud-layers');
+  el.style.display = (el.style.display === 'block') ? 'none' : 'block';
+}};
+
+window.setLayer = (key, val) => {{
+  LAYERS[key] = !!val;
+  updateCablesAndTable();
+}};
+
+window.applyLayerPreset = (preset) => {{
+  if (preset === 'todo') {{
+    Object.assign(LAYERS, {{ sistema: true, audio: true, racks: true, trusses: true, motores: true, escenario: true }});
+  }} else if (preset === 'sistema') {{
+    Object.assign(LAYERS, {{ sistema: true, audio: false, racks: false, trusses: false, motores: false, escenario: true }});
+  }} else if (preset === 'audio') {{
+    Object.assign(LAYERS, {{ sistema: true, audio: true, racks: true, trusses: false, motores: false, escenario: true }});
+  }} else if (preset === 'rigging') {{
+    Object.assign(LAYERS, {{ sistema: true, audio: false, racks: false, trusses: true, motores: true, escenario: true }});
+  }} else if (preset === 'cables') {{
+    Object.assign(LAYERS, {{ sistema: false, audio: true, racks: true, trusses: false, motores: true, escenario: true }});
+  }}
+  updateCablesAndTable();
+}};
+
 function redondearManguera(m) {{
   const est = [3, 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 75, 100];
   for (const e of est) if (m <= e) return `${{e}}m`;
@@ -1291,7 +1398,6 @@ function redondearSocapex(m) {{
 }}
 
 function descomponerCEE16A(m) {{
-  // Medidas estándar CEE16A 4-pin rojo: 5, 10, 15, 20, 25 m
   const est = [5, 10, 15, 20, 25];
   const piezas = [];
   let rem = m;
@@ -1362,6 +1468,7 @@ function dibujarLineaFF(pts, colorHex) {{
     new THREE.BufferGeometry().setFromPoints(pts),
     new THREE.LineBasicMaterial({{ color: colorHex }})
   );
+  line.visible = LAYERS.audio;
   scene.add(line);
   ffLines.push(line);
 }}
@@ -1371,7 +1478,7 @@ function dibujarLineaMotor(pts, colorHex) {{
     new THREE.BufferGeometry().setFromPoints(pts),
     new THREE.LineBasicMaterial({{ color: colorHex }})
   );
-  line.visible = showMotorCables;
+  line.visible = LAYERS.motores;
   scene.add(line);
   motorCableLines.push(line);
 }}
@@ -1396,7 +1503,6 @@ function actualizarCableadoMotores(tbody) {{
 
     const motoresLado = [];
 
-    // 1) Motores de arrays volados de este lado (por defecto 2: Front/Rear; editable a 1)
     const arraysLado = DATA.systems.filter(s => s.flown && s.side === side);
     arraysLado.forEach(sys => {{
       const o = sysOrigins[sys.name];
@@ -1419,12 +1525,11 @@ function actualizarCableadoMotores(tbody) {{
     motoresLado.forEach(m => {{
       const dot = new THREE.Mesh(new THREE.SphereGeometry(0.10, 8, 8), dotMat);
       dot.position.copy(m.pos);
-      dot.visible = showMotorCables;
+      dot.visible = LAYERS.motores;
       scene.add(dot);
       arrayMotorDots.push(dot);
     }});
 
-    // 2) Motores de Trusses en este lado
     const trussesLado = Object.values(trussObjects).filter(t => (t.userData.side || (t.position.x < 0 ? 'L' : 'R')) === side);
     trussesLado.forEach(tGrp => {{
       const wPts = getTrussWorldPoints(tGrp);
@@ -1443,7 +1548,6 @@ function actualizarCableadoMotores(tbody) {{
       }});
     }});
 
-    // 3) Motores de Cable Picks en este lado
     const picksLado = Object.values(pickObjects).filter(p => (p.position.x < 0 ? 'L' : 'R') === side);
     picksLado.forEach(pGrp => {{
       const pW = pGrp.position.clone();
@@ -1479,8 +1583,6 @@ function actualizarCableadoMotores(tbody) {{
     const mainPick = picksLado.length > 0 ? picksLado[0] : null;
 
     if (useSoca) {{
-      boGrp.visible = showMotorCables;
-
       if (!boGrp.userData.manualMoved) {{
         let optPos;
         if (mainTruss) {{
@@ -1508,7 +1610,6 @@ function actualizarCableadoMotores(tbody) {{
 
       const boPos = boGrp.position.clone();
 
-      // 1) Troncal(es) Socapex: Distro -> Desembarco -> Breakout
       const ptsSoca = [dPos.clone(), new THREE.Vector3(dPos.x, 0.08, dPos.z)];
       let sDes = 'A plomo';
 
@@ -1558,7 +1659,6 @@ function actualizarCableadoMotores(tbody) {{
         isSoca: true
       }});
 
-      // 2) Ramales CEE16A 4-pin rojo desde el Breakout a cada motor (+1m en motor)
       motoresLado.forEach((m) => {{
         let ptsRamal;
         if (m.source === 'truss' && m.trussGrp) {{
@@ -1600,9 +1700,6 @@ function actualizarCableadoMotores(tbody) {{
         }});
       }});
     }} else {{
-      // MODO DIRECTO CEE16A ROJO
-      boGrp.visible = false;
-
       motoresLado.forEach((m) => {{
         const ptsDir = [dPos.clone(), new THREE.Vector3(dPos.x, 0.08, dPos.z)];
         let desTxt = 'A plomo';
@@ -1658,7 +1755,7 @@ function actualizarCableadoMotores(tbody) {{
     }}
   }});
 
-  if (showMotorCables) {{
+  if (LAYERS.motores) {{
     motorReportRows.forEach(r => {{
       const tr = document.createElement('tr');
       tr.innerHTML = `
@@ -1770,18 +1867,20 @@ function actualizarFrontfill(tbody) {{
     }}
   }}
 
-  ffReportRows.forEach(r => {{
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td><span style="color:${{r.color}}">●</span> ${{r.sys}}</td>
-      <td>${{r.mat}}</td>
-      <td>${{r.des}}</td>
-      <td>${{r.rack}}</td>
-      <td>${{r.dist.toFixed(1)}}m</td>
-      <td><span class="badge">${{r.count}}× ${{r.cable}} ${{r.tiro}}</span></td>
-    `;
-    tbody.appendChild(tr);
-  }});
+  if (LAYERS.audio) {{
+    ffReportRows.forEach(r => {{
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><span style="color:${{r.color}}">●</span> ${{r.sys}}</td>
+        <td>${{r.mat}}</td>
+        <td>${{r.des}}</td>
+        <td>${{r.rack}}</td>
+        <td>${{r.dist.toFixed(1)}}m</td>
+        <td><span class="badge">${{r.count}}× ${{r.cable}} ${{r.tiro}}</span></td>
+      `;
+      tbody.appendChild(tr);
+    }});
+  }}
 }}
 
 function getRouteLabel(route) {{
@@ -1865,27 +1964,30 @@ function updateCablesAndTable(skipHudRebuild = false) {{
     entry.lastTotal = total;
     entry.lastTiro = tiro;
 
-    const cableShort = run.cableType.split(' (')[0];
-    const boTxt = run.breakouts > 0 ? ` + ${{run.breakouts}}×BO` : '';
-    const desShort = getRouteLabel(run.route);
-    const warnBridge = entry.maxJumpDist > 4.0 ? ` <span class="warn-txt" title="Puente > 4m">⚠️${{entry.maxJumpDist.toFixed(1)}}m</span>` : '';
+    if (LAYERS.audio) {{
+      const cableShort = run.cableType.split(' (')[0];
+      const boTxt = run.breakouts > 0 ? ` + ${{run.breakouts}}×BO` : '';
+      const desShort = getRouteLabel(run.route);
+      const warnBridge = entry.maxJumpDist > 4.0 ? ` <span class="warn-txt" title="Puente > 4m">⚠️${{entry.maxJumpDist.toFixed(1)}}m</span>` : '';
 
-    const tr = document.createElement('tr');
-    tr.style.cursor = 'pointer';
-    tr.onclick = () => {{ selectCableEntry(entry); }};
-    tr.innerHTML = `
-      <td><span style="color:${{entry.baseColor}}">●</span> ${{run.system}}</td>
-      <td>${{run.modelo}}</td>
-      <td>${{desShort}}${{warnBridge}}</td>
-      <td>${{run.rack}}</td>
-      <td>${{dist.toFixed(1)}}m</td>
-      <td><span class="badge">${{run.cableCount}}× ${{cableShort}} ${{tiro}}${{boTxt}}</span></td>
-    `;
-    tbody.appendChild(tr);
+      const tr = document.createElement('tr');
+      tr.style.cursor = 'pointer';
+      tr.onclick = () => {{ selectCableEntry(entry); }};
+      tr.innerHTML = `
+        <td><span style="color:${{entry.baseColor}}">●</span> ${{run.system}}</td>
+        <td>${{run.modelo}}</td>
+        <td>${{desShort}}${{warnBridge}}</td>
+        <td>${{run.rack}}</td>
+        <td>${{dist.toFixed(1)}}m</td>
+        <td><span class="badge">${{run.cableCount}}× ${{cableShort}} ${{tiro}}${{boTxt}}</span></td>
+      `;
+      tbody.appendChild(tr);
+    }}
   }});
 
   actualizarFrontfill(tbody);
   actualizarCableadoMotores(tbody);
+  applyLayerVisibility();
   if (!skipHudRebuild) updateSelectedHUD();
 }}
 
@@ -1942,6 +2044,7 @@ window.reubicarBreakoutOptimo = (side) => {{
 window.crearNuevoPickParaSeleccion = () => {{
   const targets = getTargetRunEntries();
   if (!targets.length) return;
+  LAYERS.trusses = true;
   const ref = getLastNodeExitPos(selectedRunEntry.run);
   const lado = ref.pos.x < 0 ? 'L' : 'R';
   const pickName = `Pick ${{lado}}${{pickCounter++}}`;
@@ -1961,6 +2064,7 @@ window.crearNuevoPickParaSeleccion = () => {{
 window.crearNuevoTrussParaSeleccion = () => {{
   const targets = getTargetRunEntries();
   if (!targets.length) return;
+  LAYERS.trusses = true;
   const ref = getLastNodeExitPos(selectedRunEntry.run);
   const lado = ref.pos.x < 0 ? 'L' : 'R';
   const trussName = `Truss ${{lado}}${{trussCounter++}}`;
@@ -2574,7 +2678,8 @@ renderer.domElement.addEventListener('pointerup', (e) => {{
     return;
   }}
 
-  const hitsCable = raycaster.intersectObjects(cableLines, false);
+  const visibleCables = cableLines.filter(l => l.visible);
+  const hitsCable = raycaster.intersectObjects(visibleCables, false);
   if (hitsCable.length > 0) {{
     selectCableEntry(hitsCable[0].object.userData.runEntry);
     return;
@@ -2598,16 +2703,9 @@ window.setView = (mode) => {{
   orbit.update();
 }};
 
-let solidVisible = true;
 window.toggleWireframe = () => {{
   solidVisible = !solidVisible;
-  dxfSolidMeshes.forEach(m => m.visible = solidVisible);
-}};
-
-window.toggleCablesMotores = () => {{
-  showMotorCables = !showMotorCables;
-  document.getElementById('btn-toggle-motores').textContent = showMotorCables ? '⛓️ Motores: ON' : '⛓️ Motores: OFF';
-  updateCablesAndTable();
+  applyLayerVisibility();
 }};
 
 let tablaAbierta = false;
