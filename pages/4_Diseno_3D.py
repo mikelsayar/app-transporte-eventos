@@ -626,7 +626,7 @@ else:
             "id": int(idx),
             "system": sis,
             "rack": rk,
-            "desembarco": DESEMBARCO_PLOMO,
+            "route": [],
             "dropT": 1.0,
             "cajas": cajas,
             "modelo": str(mat),
@@ -694,7 +694,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (TRUSSES MODULARES RECTO / L / U + MOTORES SIMÉTRICOS)
+# 5. VISOR 3D CENTRALIZADO (TRUSSES ENCADENABLES, GIRO LIBRE Y MOTORES EN ESQUINAS)
 # ==========================================
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -726,9 +726,9 @@ html_threejs = f"""
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 460px; line-height: 1.45; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 470px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
-  #hud-selected {{ bottom: 12px; left: 12px; width: 365px; max-height: 440px; overflow-y: auto; display: none; line-height: 1.45; }}
+  #hud-selected {{ bottom: 12px; left: 12px; width: 380px; max-height: 490px; overflow-y: auto; display: none; line-height: 1.45; }}
   #hud-table {{ bottom: 12px; right: 12px; max-width: 650px; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
@@ -771,8 +771,8 @@ html_threejs = f"""
 <div id="container">
   <div id="hud-help" class="hud">
     <b>Trabajo en 3D:</b><br>
-    • <b>Clic en un cable</b> → crear <span style="color:#c4b5fd;">Truss</span> (Recto/L/U), <span style="color:#f1c40f;">Motor Pick</span> o volver a plomo.<br>
-    • <b>Clic en <span style="color:#ff5c5c;">Touring</span>, <span style="color:#c4b5fd;">Truss</span>, <span style="color:#f1c40f;">Pick</span> o <span style="color:#22d3ee;">Cajetín FF</span></b> → mover y configurar.<br>
+    • <b>Clic en un cable</b> → crear/encadenar <span style="color:#c4b5fd;">Trusses</span>, <span style="color:#f1c40f;">Pick</span> o volver a plomo.<br>
+    • <b>Clic en <span style="color:#c4b5fd;">Truss</span></b> → giro libre (0°–359°), Recto/L/U, motores y encadenar otro tramo.<br>
     • <b>Cables:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
       <span style="color:#fb923c;">■ NLT8</span> &nbsp;
@@ -931,7 +931,7 @@ function createPickMesh(name, posThree) {{
   return pickGroup;
 }}
 
-// --- 5. TRUSSES MODULARES (RECTO / L / U + MÓDULOS 0.5/1/2/3/4m + MOTORES SIMÉTRICOS) ---
+// --- 5. TRUSSES MODULARES (RECTO / L / U + MOTORES EN ESQUINAS + GIRO LIBRE) ---
 function descomponerModulosTruss(metros) {{
   const mods = [4, 3, 2, 1, 0.5];
   let rem = Math.round(Math.max(1.0, metros) * 2);
@@ -947,6 +947,12 @@ function descomponerModulosTruss(metros) {{
   return res;
 }}
 
+function getTrussSegmentLengths(cfg) {{
+  if (cfg.shape === 'L') return [cfg.lenA, cfg.lenB];
+  if (cfg.shape === 'U') return [cfg.lenA, cfg.lenB, cfg.lenC];
+  return [cfg.lenA];
+}}
+
 function textoModulosTruss(trussCfg) {{
   const segs = getTrussSegmentLengths(trussCfg);
   const totalMods = {{}};
@@ -960,12 +966,6 @@ function textoModulosTruss(trussCfg) {{
   const corners = trussCfg.shape === 'L' ? 1 : (trussCfg.shape === 'U' ? 2 : 0);
   if (corners > 0) parts.push(`${{corners}}×Dado 90°`);
   return {{ text: parts.join(' + '), mods: totalMods, corners }};
-}}
-
-function getTrussSegmentLengths(cfg) {{
-  if (cfg.shape === 'L') return [cfg.lenA, cfg.lenB];
-  if (cfg.shape === 'U') return [cfg.lenA, cfg.lenB, cfg.lenC];
-  return [cfg.lenA];
 }}
 
 function getTrussLocalPoints(cfg) {{
@@ -998,16 +998,59 @@ function getTrussWorldPoints(trussGroup) {{
   return localPts.map(p => p.clone().applyMatrix4(trussGroup.matrixWorld));
 }}
 
-function getTrussMotorDistances(cfg) {{
-  const totalLen = getTrussSegmentLengths(cfg).reduce((a, b) => a + b, 0);
-  const n = Math.max(2, cfg.motors);
-  const margin = Math.min(0.5, totalLen * 0.2);
-  const usable = Math.max(0.1, totalLen - 2 * margin);
-  const dists = [];
-  for (let i = 0; i < n; i++) {{
-    dists.push(margin + (usable * i) / (n - 1));
+function getTrussMotorInfo(cfg) {{
+  // Motores obligatorios:
+  //   Recto (I): 2 (a 50 cm de cada extremo)
+  //   En L:      3 (inicio 50 cm, esquina 90°, final 50 cm)
+  //   En U:      4 (inicio 50 cm, esquina 1, esquina 2, final 50 cm)
+  // Motores extra (cfg.extraMotors): se reparten simétricamente en el tramo con mayor vano.
+  const segs = getTrussSegmentLengths(cfg);
+  const spans = [];
+  let acc = 0;
+  for (let i = 0; i < segs.length; i++) {{
+    const L = segs[i];
+    const mStart = (i === 0) ? Math.min(0.5, L * 0.2) : 0.0;
+    const mEnd = (i === segs.length - 1) ? Math.min(0.5, L * 0.2) : 0.0;
+    const s0 = acc + mStart;
+    const s1 = acc + L - mEnd;
+    spans.push({{ s0, s1, len: Math.max(0.1, s1 - s0), extras: 0 }});
+    acc += L;
   }}
-  return {{ dists, totalLen, spacing: usable / (n - 1) }};
+
+  const extraCount = Math.max(0, cfg.extraMotors || 0);
+  for (let e = 0; e < extraCount; e++) {{
+    let bestIdx = 0;
+    let bestSpacing = -1;
+    for (let i = 0; i < spans.length; i++) {{
+      const sp = spans[i].len / (spans[i].extras + 1);
+      if (sp > bestSpacing) {{
+        bestSpacing = sp;
+        bestIdx = i;
+      }}
+    }}
+    spans[bestIdx].extras++;
+  }}
+
+  const dists = [];
+  let maxSpacing = 0;
+  for (let i = 0; i < spans.length; i++) {{
+    const sp = spans[i];
+    const divs = sp.extras + 1;
+    maxSpacing = Math.max(maxSpacing, sp.len / divs);
+    const startK = (i === 0) ? 0 : 1;
+    for (let k = startK; k <= divs; k++) {{
+      dists.push(sp.s0 + (sp.len * k) / divs);
+    }}
+  }}
+
+  const minMotors = segs.length + 1;
+  return {{
+    dists,
+    totalLen: acc,
+    totalMotors: dists.length,
+    minMotors,
+    maxSpacing
+  }};
 }}
 
 function rebuildTrussVisual(trussGroup) {{
@@ -1042,8 +1085,7 @@ function rebuildTrussVisual(trussGroup) {{
     hitMeshes.push(mesh);
     draggableMeshes.push(mesh);
 
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat);
-    mesh.add(edges);
+    mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat));
 
     const nRings = Math.max(1, Math.floor(len));
     for (let r = 1; r < nRings; r++) {{
@@ -1066,11 +1108,11 @@ function rebuildTrussVisual(trussGroup) {{
     draggableMeshes.push(cMesh);
   }}
 
-  const {{ dists }} = getTrussMotorDistances(cfg);
+  const infoM = getTrussMotorInfo(cfg);
   const motorMat = new THREE.MeshStandardMaterial({{ color: 0xfacc15, emissive: 0x422006 }});
   const chainMat = new THREE.LineBasicMaterial({{ color: 0xfde047, transparent: true, opacity: 0.75 }});
 
-  dists.forEach(d => {{
+  infoM.dists.forEach(d => {{
     const pM = samplePointAlongPolyline(localPts, d);
     const mGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.34, 8);
     const mMesh = new THREE.Mesh(mGeo, motorMat);
@@ -1087,21 +1129,23 @@ function rebuildTrussVisual(trussGroup) {{
   trussGroup.userData.hitMeshes = hitMeshes;
 }}
 
-function createTruss(name, posThree, side) {{
+function createTruss(name, posThree, side, lenA = 6.0, rotDeg = 0) {{
   const grp = new THREE.Group();
   grp.position.copy(posThree);
+  grp.rotation.y = THREE.MathUtils.degToRad(rotDeg);
   grp.userData = {{
     type: 'truss',
     name: name,
+    side: side,
     hitMeshes: [],
     cfg: {{
       shape: 'I',
-      lenA: 6.0,
+      lenA: lenA,
       lenB: 4.0,
       lenC: 4.0,
       turnDir: side === 'L' ? -1 : 1,
-      motors: 2,
-      rotDeg: 0
+      extraMotors: 0,
+      rotDeg: rotDeg
     }}
   }};
   rebuildTrussVisual(grp);
@@ -1158,10 +1202,11 @@ const runEntries = [];
 const cableLines = [];
 
 DATA.runs.forEach((run, i) => {{
+  run.route = Array.isArray(run.route) ? run.route : [];
   const mat = new THREE.LineBasicMaterial({{ color: run.color }});
   const line = new THREE.Line(new THREE.BufferGeometry(), mat);
   scene.add(line);
-  const entry = {{ run, line, baseColor: run.color, offsetIdx: i, lastDist: 0, lastTotal: 0, lastTiro: '', jumpDist: 0 }};
+  const entry = {{ run, line, baseColor: run.color, offsetIdx: i, lastDist: 0, lastTotal: 0, lastTiro: '', maxJumpDist: 0 }};
   line.userData = {{ runEntry: entry }};
   runEntries.push(entry);
   cableLines.push(line);
@@ -1342,6 +1387,10 @@ function actualizarFrontfill(tbody) {{
   }});
 }}
 
+function getRouteLabel(route) {{
+  return (route && route.length > 0) ? route.join(' → ') : 'A plomo';
+}}
+
 function updateCablesAndTable() {{
   const tbody = document.getElementById('cable-tbody');
   tbody.innerHTML = '';
@@ -1356,52 +1405,59 @@ function updateCablesAndTable() {{
     line.material.color.set(isSel ? '#ffffff' : entry.baseColor);
 
     const r = rkGroup.position;
-    const pickGroup = (run.desembarco && pickObjects[run.desembarco]) ? pickObjects[run.desembarco] : null;
-    const trussGroup = (run.desembarco && trussObjects[run.desembarco]) ? trussObjects[run.desembarco] : null;
     const sep = ((offsetIdx % 5) - 2) * 0.05;
     const pts = [new THREE.Vector3(o.x + sep, o.y, o.z)];
-    entry.jumpDist = 0;
+    let prevPt = o.clone();
+    entry.maxJumpDist = 0;
 
-    if (trussGroup) {{
-      const wPts = getTrussWorldPoints(trussGroup);
-      const closest = closestDistAlongPolyline(wPts, o);
-      entry.jumpDist = Math.hypot(o.x - closest.point.x, o.z - closest.point.z);
-      const dropDist = closest.totalLen * (run.dropT !== undefined ? run.dropT : 1.0);
-      const trussPath = slicePolyline(wPts, closest.along, dropDist);
+    run.route = (run.route || []).filter(n => trussObjects[n] || pickObjects[n]);
 
-      const entryPt = trussPath[0];
-      const midJump = new THREE.Vector3(
-        (o.x + entryPt.x) / 2 + sep,
-        Math.max(0.5, Math.min(o.y, entryPt.y) - Math.min(DATA.senoPick, entry.jumpDist * 0.35 + 0.3)),
-        (o.z + entryPt.z) / 2
-      );
-      pts.push(midJump);
-      trussPath.forEach(tp => pts.push(new THREE.Vector3(tp.x + sep, tp.y - 0.22, tp.z)));
+    run.route.forEach((nodeName, idxNode) => {{
+      const isLast = (idxNode === run.route.length - 1);
+      const tGrp = trussObjects[nodeName];
+      const pGrp = pickObjects[nodeName];
 
-      const exitPt = trussPath[trussPath.length - 1];
-      pts.push(new THREE.Vector3(exitPt.x + sep, 0.05, exitPt.z));
-      pts.push(new THREE.Vector3(r.x + sep, 0.05, exitPt.z));
-      pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
-      pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
-    }} else if (pickGroup) {{
-      const p = pickGroup.position;
-      entry.jumpDist = Math.hypot(o.x - p.x, o.z - p.z);
-      const mid = new THREE.Vector3(
-        (o.x + p.x) / 2 + sep,
-        Math.max(0.5, Math.min(o.y, p.y) - DATA.senoPick),
-        (o.z + p.z) / 2
-      );
-      pts.push(mid, new THREE.Vector3(p.x + sep, p.y, p.z));
-      pts.push(new THREE.Vector3(p.x + sep, 0.05, p.z));
-      pts.push(new THREE.Vector3(r.x + sep, 0.05, p.z));
-      pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
-      pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
-    }} else {{
-      pts.push(new THREE.Vector3(o.x + sep, 0.05, o.z));
-      pts.push(new THREE.Vector3(r.x + sep, 0.05, o.z));
-      pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
-      pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
-    }}
+      if (tGrp) {{
+        const wPts = getTrussWorldPoints(tGrp);
+        const closest = closestDistAlongPolyline(wPts, prevPt);
+        const jumpD = Math.hypot(prevPt.x - closest.point.x, prevPt.z - closest.point.z);
+        entry.maxJumpDist = Math.max(entry.maxJumpDist, jumpD);
+
+        let exitAlong;
+        if (isLast) {{
+          exitAlong = closest.totalLen * (run.dropT !== undefined ? run.dropT : 1.0);
+        }} else {{
+          exitAlong = (closest.along <= closest.totalLen * 0.5) ? closest.totalLen : 0.0;
+        }}
+
+        const trussPath = slicePolyline(wPts, closest.along, exitAlong);
+        const entryPt = trussPath[0];
+        const midJump = new THREE.Vector3(
+          (prevPt.x + entryPt.x) / 2 + sep,
+          Math.max(0.5, Math.min(prevPt.y, entryPt.y) - Math.min(DATA.senoPick, jumpD * 0.35 + 0.25)),
+          (prevPt.z + entryPt.z) / 2
+        );
+        pts.push(midJump);
+        trussPath.forEach(tp => pts.push(new THREE.Vector3(tp.x + sep, tp.y - 0.22, tp.z)));
+        prevPt = trussPath[trussPath.length - 1].clone();
+      }} else if (pGrp) {{
+        const p = pGrp.position;
+        const jumpD = Math.hypot(prevPt.x - p.x, prevPt.z - p.z);
+        entry.maxJumpDist = Math.max(entry.maxJumpDist, jumpD);
+        const mid = new THREE.Vector3(
+          (prevPt.x + p.x) / 2 + sep,
+          Math.max(0.5, Math.min(prevPt.y, p.y) - Math.min(DATA.senoPick, jumpD * 0.35 + 0.3)),
+          (prevPt.z + p.z) / 2
+        );
+        pts.push(mid, new THREE.Vector3(p.x + sep, p.y, p.z));
+        prevPt = p.clone();
+      }}
+    }});
+
+    pts.push(new THREE.Vector3(prevPt.x + sep, 0.05, prevPt.z));
+    pts.push(new THREE.Vector3(r.x + sep, 0.05, prevPt.z));
+    pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
+    pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
 
     line.geometry.setFromPoints(pts);
 
@@ -1414,8 +1470,8 @@ function updateCablesAndTable() {{
 
     const cableShort = run.cableType.split(' (')[0];
     const boTxt = run.breakouts > 0 ? ` + ${{run.breakouts}}×BO` : '';
-    const desShort = (pickGroup || trussGroup) ? run.desembarco : 'A plomo';
-    const warnBridge = entry.jumpDist > 4.0 ? ` <span class="warn-txt" title="Puente > 4m">⚠️${{entry.jumpDist.toFixed(1)}}m</span>` : '';
+    const desShort = getRouteLabel(run.route);
+    const warnBridge = entry.maxJumpDist > 4.0 ? ` <span class="warn-txt" title="Puente > 4m">⚠️${{entry.maxJumpDist.toFixed(1)}}m</span>` : '';
 
     const tr = document.createElement('tr');
     tr.style.cursor = 'pointer';
@@ -1441,19 +1497,43 @@ function selectCableEntry(entry) {{
   updateCablesAndTable();
 }}
 
-// --- ACCIONES DE CABLE (PICK / TRUSS / PLOMO) ---
-window.crearNuevoPickParaSeleccion = () => {{
-  if (!selectedRunEntry) return;
+function getTargetRunEntries() {{
+  if (!selectedRunEntry) return [];
+  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
   const sysName = selectedRunEntry.run.system;
-  const o = sysOrigins[sysName];
-  const lado = o.x < 0 ? 'L' : 'R';
+  return runEntries.filter(e => soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName));
+}}
+
+function getLastNodeExitPos(run) {{
+  const o = sysOrigins[run.system];
+  if (!run.route || run.route.length === 0) return {{ pos: o.clone(), dir: new THREE.Vector3(0, 0, -1) }};
+  const last = run.route[run.route.length - 1];
+  if (trussObjects[last]) {{
+    const wPts = getTrussWorldPoints(trussObjects[last]);
+    const pEnd = wPts[wPts.length - 1];
+    const pPrev = wPts[wPts.length - 2];
+    const dir = new THREE.Vector3().subVectors(pEnd, pPrev).normalize();
+    return {{ pos: pEnd.clone(), dir }};
+  }}
+  if (pickObjects[last]) {{
+    return {{ pos: pickObjects[last].position.clone(), dir: new THREE.Vector3(0, 0, -1) }};
+  }}
+  return {{ pos: o.clone(), dir: new THREE.Vector3(0, 0, -1) }};
+}}
+
+// --- ACCIONES DE CABLE (PICK / TRUSS / ENCADENAR / PLOMO) ---
+window.crearNuevoPickParaSeleccion = () => {{
+  const targets = getTargetRunEntries();
+  if (!targets.length) return;
+  const ref = getLastNodeExitPos(selectedRunEntry.run);
+  const lado = ref.pos.x < 0 ? 'L' : 'R';
   const pickName = `Pick ${{lado}}${{pickCounter++}}`;
-  const pos3 = new THREE.Vector3(o.x, Math.max(1.5, o.y - 0.5), o.z - 2.0);
+  const pos3 = ref.pos.clone().addScaledVector(ref.dir, 1.8);
+  pos3.y = Math.max(1.5, pos3.y - 0.3);
   const newPick = createPickMesh(pickName, pos3);
 
-  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
-  runEntries.forEach(e => {{
-    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) e.run.desembarco = pickName;
+  targets.forEach(e => {{
+    if (!e.run.route.includes(pickName)) e.run.route.push(pickName);
   }});
 
   selectedRunEntry = null;
@@ -1462,20 +1542,19 @@ window.crearNuevoPickParaSeleccion = () => {{
 }};
 
 window.crearNuevoTrussParaSeleccion = () => {{
-  if (!selectedRunEntry) return;
-  const sysName = selectedRunEntry.run.system;
-  const o = sysOrigins[sysName];
-  const lado = o.x < 0 ? 'L' : 'R';
+  const targets = getTargetRunEntries();
+  if (!targets.length) return;
+  const ref = getLastNodeExitPos(selectedRunEntry.run);
+  const lado = ref.pos.x < 0 ? 'L' : 'R';
   const trussName = `Truss ${{lado}}${{trussCounter++}}`;
-  const pos3 = new THREE.Vector3(o.x, Math.max(2.0, o.y + 0.2), o.z - 1.5);
-  const newTruss = createTruss(trussName, pos3, lado);
+  const sepIni = selectedRunEntry.run.route.length > 0 ? 1.0 : 1.5;
+  const pos3 = ref.pos.clone().addScaledVector(ref.dir, sepIni);
+  pos3.y = Math.max(2.0, pos3.y);
+  const newTruss = createTruss(trussName, pos3, lado, 5.0, 0);
 
-  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
-  runEntries.forEach(e => {{
-    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
-      e.run.desembarco = trussName;
-      e.run.dropT = 1.0;
-    }}
+  targets.forEach(e => {{
+    if (!e.run.route.includes(trussName)) e.run.route.push(trussName);
+    e.run.dropT = 1.0;
   }});
 
   selectedRunEntry = null;
@@ -1483,37 +1562,37 @@ window.crearNuevoTrussParaSeleccion = () => {{
   updateCablesAndTable();
 }};
 
-window.asignarDesembarcoExistente = (targetName) => {{
-  if (!selectedRunEntry || !targetName) return;
-  const sysName = selectedRunEntry.run.system;
-  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
-  runEntries.forEach(e => {{
-    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
-      e.run.desembarco = targetName;
-      if (trussObjects[targetName]) e.run.dropT = 1.0;
-    }}
+window.anadirNodoExistenteARuta = (targetName) => {{
+  const targets = getTargetRunEntries();
+  if (!targets.length || !targetName) return;
+  targets.forEach(e => {{
+    if (!e.run.route.includes(targetName)) e.run.route.push(targetName);
+    if (trussObjects[targetName]) e.run.dropT = 1.0;
+  }});
+  updateCablesAndTable();
+}};
+
+window.quitarUltimoNodoRuta = () => {{
+  const targets = getTargetRunEntries();
+  if (!targets.length) return;
+  targets.forEach(e => {{
+    if (e.run.route.length > 0) e.run.route.pop();
   }});
   updateCablesAndTable();
 }};
 
 window.cambiarPuntoBajadaCable = (valPct) => {{
-  if (!selectedRunEntry) return;
-  const sysName = selectedRunEntry.run.system;
-  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
+  const targets = getTargetRunEntries();
+  if (!targets.length) return;
   const t = Math.max(0, Math.min(1, parseFloat(valPct) / 100));
-  runEntries.forEach(e => {{
-    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) e.run.dropT = t;
-  }});
+  targets.forEach(e => {{ e.run.dropT = t; }});
   updateCablesAndTable();
 }};
 
 window.volverAPlomoSeleccion = () => {{
-  if (!selectedRunEntry) return;
-  const sysName = selectedRunEntry.run.system;
-  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
-  runEntries.forEach(e => {{
-    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) e.run.desembarco = DATA.plomoLabel;
-  }});
+  const targets = getTargetRunEntries();
+  if (!targets.length) return;
+  targets.forEach(e => {{ e.run.route = []; }});
   updateCablesAndTable();
 }};
 
@@ -1535,20 +1614,27 @@ window.stepTrussLen = (field, delta) => {{
   updateCablesAndTable();
 }};
 
-window.stepTrussMotors = (delta) => {{
+window.stepTrussExtraMotors = (delta) => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'truss') return;
-  obj.userData.cfg.motors = Math.max(2, Math.min(12, obj.userData.cfg.motors + delta));
+  obj.userData.cfg.extraMotors = Math.max(0, Math.min(10, (obj.userData.cfg.extraMotors || 0) + delta));
   rebuildTrussVisual(obj);
   updateCablesAndTable();
 }};
 
-window.rotarTruss = (deltaDeg) => {{
+window.setTrussAngle = (deg) => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'truss') return;
-  obj.userData.cfg.rotDeg = (obj.userData.cfg.rotDeg + deltaDeg + 360) % 360;
-  obj.rotation.y = THREE.MathUtils.degToRad(obj.userData.cfg.rotDeg);
+  const norm = ((Math.round(parseFloat(deg)) % 360) + 360) % 360;
+  obj.userData.cfg.rotDeg = norm;
+  obj.rotation.y = THREE.MathUtils.degToRad(norm);
   updateCablesAndTable();
+}};
+
+window.stepTrussAngle = (deltaDeg) => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  window.setTrussAngle((obj.userData.cfg.rotDeg || 0) + deltaDeg);
 }};
 
 window.voltearTruss = () => {{
@@ -1559,12 +1645,38 @@ window.voltearTruss = () => {{
   updateCablesAndTable();
 }};
 
+window.encadenarTrussDesdeSeleccion = () => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  const prevName = obj.userData.name;
+  const side = obj.userData.side || (obj.position.x < 0 ? 'L' : 'R');
+  const wPts = getTrussWorldPoints(obj);
+  const pEnd = wPts[wPts.length - 1];
+  const pPrev = wPts[wPts.length - 2];
+  const dir = new THREE.Vector3().subVectors(pEnd, pPrev).normalize();
+
+  // Nuevo tramo separado 1.0 m del extremo actual, de 4.0 m, heredando rotación (listo para girar 10°, 20°, 40°...)
+  const posNext = pEnd.clone().addScaledVector(dir, 1.0);
+  const nextName = `Truss ${{side}}${{trussCounter++}}`;
+  const newTruss = createTruss(nextName, posNext, side, 4.0, obj.userData.cfg.rotDeg || 0);
+
+  runEntries.forEach(e => {{
+    if (e.run.route.length > 0 && e.run.route[e.run.route.length - 1] === prevName) {{
+      e.run.route.push(nextName);
+      e.run.dropT = 1.0;
+    }}
+  }});
+
+  transform.attach(newTruss);
+  updateCablesAndTable();
+}};
+
 window.eliminarTrussSeleccionado = () => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'truss') return;
   const tName = obj.userData.name;
   runEntries.forEach(e => {{
-    if (e.run.desembarco === tName) e.run.desembarco = DATA.plomoLabel;
+    e.run.route = (e.run.route || []).filter(n => n !== tName);
   }});
   transform.detach();
   (obj.userData.hitMeshes || []).forEach(m => {{
@@ -1581,7 +1693,7 @@ window.eliminarPickSeleccionado = () => {{
   if (!obj || obj.userData.type !== 'pick') return;
   const pName = obj.userData.name;
   runEntries.forEach(e => {{
-    if (e.run.desembarco === pName) e.run.desembarco = DATA.plomoLabel;
+    e.run.route = (e.run.route || []).filter(n => n !== pName);
   }});
   transform.detach();
   scene.remove(obj);
@@ -1610,7 +1722,7 @@ function updateSelectedHUD() {{
         <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
       `;
     }} else if (obj.userData.type === 'pick') {{
-      const conectados = [...new Set(runEntries.filter(e => e.run.desembarco === obj.userData.name).map(e => e.run.system))].join(', ') || 'Ninguno';
+      const conectados = [...new Set(runEntries.filter(e => (e.run.route || []).includes(obj.userData.name)).map(e => e.run.system))].join(', ') || 'Ninguno';
       box.style.display = 'block';
       box.innerHTML = `
         <b>⛓️ Motor: ${{obj.userData.name}}</b><br>
@@ -1622,9 +1734,9 @@ function updateSelectedHUD() {{
       `;
     }} else if (obj.userData.type === 'truss') {{
       const cfg = obj.userData.cfg;
-      const infoM = getTrussMotorDistances(cfg);
+      const infoM = getTrussMotorInfo(cfg);
       const despiece = textoModulosTruss(cfg);
-      const conectados = [...new Set(runEntries.filter(e => e.run.desembarco === obj.userData.name).map(e => e.run.system))].join(', ') || 'Ninguno';
+      const conectados = [...new Set(runEntries.filter(e => (e.run.route || []).includes(obj.userData.name)).map(e => e.run.system))].join(', ') || 'Ninguno';
 
       const lenRow = (label, field, val) => `
         <div class="ctrl-row">
@@ -1651,8 +1763,21 @@ function updateSelectedHUD() {{
             <button class="${{cfg.shape === 'L' ? 'active' : ''}}" onclick="setTrussShape('L')">En L</button>
             <button class="${{cfg.shape === 'U' ? 'active' : ''}}" onclick="setTrussShape('U')">En U</button>
             ${{cfg.shape !== 'I' ? '<button onclick="voltearTruss()" title="Voltear giro L/U">⇄</button>' : ''}}
-            <button onclick="rotarTruss(90)" title="Girar 90°">↻90°</button>
           </span>
+        </div>
+
+        <div class="ctrl-row" style="flex-direction:column; align-items:stretch;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span>Ángulo: <b>${{cfg.rotDeg}}°</b></span>
+            <span>
+              <button onclick="stepTrussAngle(-15)">-15°</button>
+              <button onclick="stepTrussAngle(-5)">-5°</button>
+              <button onclick="stepTrussAngle(5)">+5°</button>
+              <button onclick="stepTrussAngle(15)">+15°</button>
+              <button onclick="stepTrussAngle(90)">+90°</button>
+            </span>
+          </div>
+          <input type="range" min="0" max="359" step="1" value="${{cfg.rotDeg}}" oninput="setTrussAngle(this.value)">
         </div>
 
         ${{lenRow('Tramo A', 'lenA', cfg.lenA)}}
@@ -1660,16 +1785,17 @@ function updateSelectedHUD() {{
         ${{cfg.shape === 'U' ? lenRow('Tramo C', 'lenC', cfg.lenC) : ''}}
 
         <div class="ctrl-row">
-          <span>⛓️ Motores: <b>${{cfg.motors}}</b> <span style="color:#9fb3c8;">(vano ${{infoM.spacing.toFixed(1)}}m)</span></span>
+          <span>⛓️ Motores: <b>${{infoM.totalMotors}}</b> <span style="color:#9fb3c8;">(mín ${{infoM.minMotors}} · máx vano ${{infoM.maxSpacing.toFixed(1)}}m)</span></span>
           <span>
-            <button onclick="stepTrussMotors(-1)">- Motor</button>
-            <button class="primary" onclick="stepTrussMotors(1)">+ Motor</button>
+            <button onclick="stepTrussExtraMotors(-1)">- Extra</button>
+            <button class="primary" onclick="stepTrussExtraMotors(1)">+ Extra</button>
           </span>
         </div>
-        <div style="font-size:10px; color:#9fb3c8; margin-top:3px;">Extremos a 50 cm · Extras simétricos · Inicio X:${{ac[0].toFixed(1)}} Y:${{ac[1].toFixed(1)}} Z:${{ac[2].toFixed(1)}}</div>
+        <div style="font-size:10px; color:#9fb3c8; margin-top:3px;">Extremos a 50 cm + esquinas fijas · Inicio X:${{ac[0].toFixed(1)}} Y:${{ac[1].toFixed(1)}} Z:${{ac[2].toFixed(1)}}</div>
 
         <div class="btn-row">
-          <button class="danger" onclick="eliminarTrussSeleccionado()">🗑️ Eliminar Truss</button>
+          <button class="truss-btn" onclick="encadenarTrussDesdeSeleccion()">+ Encadenar otro Truss (salto 1m)</button>
+          <button class="danger" onclick="eliminarTrussSeleccionado()">🗑️ Eliminar</button>
         </div>
       `;
     }}
@@ -1678,35 +1804,37 @@ function updateSelectedHUD() {{
 
   if (selectedRunEntry) {{
     const r = selectedRunEntry.run;
-    const picksDisponibles = Object.keys(pickObjects);
-    const trussesDisponibles = Object.keys(trussObjects);
+    const ruta = r.route || [];
+    const picksDisponibles = Object.keys(pickObjects).filter(p => !ruta.includes(p));
+    const trussesDisponibles = Object.keys(trussObjects).filter(t => !ruta.includes(t));
     let selHtml = '';
     if (trussesDisponibles.length > 0 || picksDisponibles.length > 0) {{
-      const optsT = trussesDisponibles.map(t => `<option value="${{t}}" ${{r.desembarco === t ? 'selected' : ''}}>🏗️ ${{t}}</option>`).join('');
-      const optsP = picksDisponibles.map(p => `<option value="${{p}}" ${{r.desembarco === p ? 'selected' : ''}}>⛓️ ${{p}}</option>`).join('');
-      selHtml = `<select onchange="asignarDesembarcoExistente(this.value)"><option value="">— Unir a Truss o Pick existente —</option>${{optsT}}${{optsP}}</select>`;
+      const optsT = trussesDisponibles.map(t => `<option value="${{t}}">🏗️ ${{t}}</option>`).join('');
+      const optsP = picksDisponibles.map(p => `<option value="${{p}}">⛓️ ${{p}}</option>`).join('');
+      selHtml = `<select onchange="anadirNodoExistenteARuta(this.value)"><option value="">— Añadir Truss o Pick existente a la ruta —</option>${{optsT}}${{optsP}}</select>`;
     }}
 
+    const lastNode = ruta.length > 0 ? ruta[ruta.length - 1] : null;
     let dropHtml = '';
-    if (trussObjects[r.desembarco]) {{
+    if (lastNode && trussObjects[lastNode]) {{
       const pct = Math.round((r.dropT !== undefined ? r.dropT : 1.0) * 100);
       dropHtml = `
         <div style="margin-top:6px;">
-          <span style="color:#c4b5fd;">Punto de bajada en Truss: <b>${{pct}}%</b></span>
+          <span style="color:#c4b5fd;">Punto de bajada en ${{lastNode}}: <b>${{pct}}%</b></span>
           <input type="range" min="0" max="100" step="5" value="${{pct}}" oninput="cambiarPuntoBajadaCable(this.value)">
         </div>
       `;
     }}
 
-    const warnTxt = selectedRunEntry.jumpDist > 4.0
-      ? `<div class="warn-txt">⚠️ Salto aéreo de ${{selectedRunEntry.jumpDist.toFixed(1)}} m (&gt; 4 m recomendados)</div>`
+    const warnTxt = selectedRunEntry.maxJumpDist > 4.0
+      ? `<div class="warn-txt">⚠️ Salto aéreo de ${{selectedRunEntry.maxJumpDist.toFixed(1)}} m (&gt; 4 m recomendados)</div>`
       : '';
 
     box.style.display = 'block';
     box.innerHTML = `
       <b>🔌 ${{r.system}}</b> (${{r.modelo}} · ${{r.modo}})<br>
       <span style="color:#9fb3c8;">Tirada:</span> ${{r.cableCount}}× ${{r.cableType.split(' (')[0]}} → ${{r.rack}}<br>
-      <span style="color:#9fb3c8;">Desembarco:</span> <b>${{r.desembarco}}</b>
+      <span style="color:#9fb3c8;">Ruta:</span> <b>${{getRouteLabel(ruta)}}</b>
       ${{warnTxt}}
       <label style="font-size:11px; color:#cbd5e1; display:block; margin-top:4px;">
         <input type="checkbox" id="chk-solo-tirada"> Aplicar solo a esta tirada
@@ -1714,6 +1842,7 @@ function updateSelectedHUD() {{
       <div class="btn-row">
         <button class="truss-btn" onclick="crearNuevoTrussParaSeleccion()">+ Nuevo Truss</button>
         <button class="primary" onclick="crearNuevoPickParaSeleccion()">+ Motor Pick</button>
+        ${{ruta.length > 0 ? '<button onclick="quitarUltimoNodoRuta()">↩️ Quitar último</button>' : ''}}
         <button onclick="volverAPlomoSeleccion()">⬇️ A plomo</button>
       </div>
       ${{selHtml}}
@@ -1728,7 +1857,7 @@ function updateSelectedHUD() {{
 window.exportReportCSV = () => {{
   const lines = [];
   lines.push('=== DETALLE DE TIRADAS ===');
-  lines.push('Sistema;Material;Modo;Desembarco;Origen;Canales;Tipo Cable;Cantidad;Real (m);Con Coca (m);Tiro Estandar;Breakouts 2xNLT4');
+  lines.push('Sistema;Material;Modo;Ruta Desembarco;Origen;Canales;Tipo Cable;Cantidad;Real (m);Con Coca (m);Tiro Estandar;Breakouts 2xNLT4');
 
   const resumenCarga = {{}};
   let totalBO = 0;
@@ -1737,7 +1866,7 @@ window.exportReportCSV = () => {{
     const r = e.run;
     const cableShort = r.cableType.split(' (')[0];
     lines.push([
-      r.system, r.modelo, r.modo, r.desembarco, r.rack, r.channels,
+      r.system, r.modelo, r.modo, getRouteLabel(r.route), r.rack, r.channels,
       cableShort, r.cableCount, e.lastDist.toFixed(1), e.lastTotal.toFixed(1),
       e.lastTiro, r.breakouts
     ].join(';'));
@@ -1762,9 +1891,10 @@ window.exportReportCSV = () => {{
   let totalTrussMotors = 0;
   Object.values(trussObjects).forEach(grp => {{
     const d = textoModulosTruss(grp.userData.cfg);
+    const infoM = getTrussMotorInfo(grp.userData.cfg);
     Object.entries(d.mods).forEach(([m, cnt]) => {{ trussModsTotal[m] = (trussModsTotal[m] || 0) + cnt; }});
     totalCorners += d.corners;
-    totalTrussMotors += grp.userData.cfg.motors;
+    totalTrussMotors += infoM.totalMotors;
   }});
 
   lines.push('');
@@ -1785,19 +1915,19 @@ window.exportReportCSV = () => {{
   if (Object.keys(trussObjects).length > 0) {{
     lines.push('');
     lines.push('=== DETALLE DE TRUSSES Y MOTORES (RIGGING) ===');
-    lines.push('Truss;Forma;Longitud Total (m);Despiece Modulos;Motores;Vano entre Motores (m);Punto Motor;X Fondo (m);Y Ancho (m);Z Altura (m)');
+    lines.push('Truss;Forma;Angulo (deg);Longitud Total (m);Despiece Modulos;Motores;Vano Max (m);Punto Motor;X Fondo (m);Y Ancho (m);Z Altura (m)');
     Object.entries(trussObjects).forEach(([name, grp]) => {{
       const cfg = grp.userData.cfg;
       const wPts = getTrussWorldPoints(grp);
-      const infoM = getTrussMotorDistances(cfg);
+      const infoM = getTrussMotorInfo(cfg);
       const despiece = textoModulosTruss(cfg);
       const formaTxt = cfg.shape === 'I' ? 'Recto' : (cfg.shape === 'L' ? 'En L' : 'En U');
       infoM.dists.forEach((d, idxM) => {{
         const pW = samplePointAlongPolyline(wPts, d);
         const ac = threeToAc(pW);
         lines.push([
-          name, formaTxt, infoM.totalLen.toFixed(1), despiece.text, cfg.motors,
-          infoM.spacing.toFixed(2), `Motor ${{idxM + 1}} (${{d.toFixed(2)}}m)`,
+          name, formaTxt, cfg.rotDeg || 0, infoM.totalLen.toFixed(1), despiece.text, infoM.totalMotors,
+          infoM.maxSpacing.toFixed(2), `Motor ${{idxM + 1}} (${{d.toFixed(2)}}m)`,
           ac[0].toFixed(2), ac[1].toFixed(2), ac[2].toFixed(2)
         ].join(';'));
       }});
