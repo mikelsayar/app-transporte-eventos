@@ -449,8 +449,6 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
                     modo_fila = modo_linkables_auto if linkable else "1 caja/vía (Fijo)"
                     ch_req = math.ceil(n_cajas_lado / 2) * ch_c if modo_fila == "Link x2" else n_cajas_lado * ch_c
 
-                    # Regla: en cualquier sistema volado que supere 4 ch (ej. 8 KSL/XSL = 8 ch),
-                    # priorizamos LK25 (12 ch) antes que tirar varios NLT8.
                     if tipo == "array":
                         cable_sug = "LK25 (12 ch)" if ch_req > 4 else "NLT8 (4 ch)"
                     else:
@@ -488,7 +486,7 @@ with st.sidebar:
     st.markdown("---")
     st.header("🔌 3. Márgenes de Cable")
     margen_coca = st.number_input("Coca / peinado (m)", value=4.0, step=0.5)
-    seno_pick = st.number_input("Comba Cable Pick (m)", value=1.5, step=0.5)
+    seno_pick = st.number_input("Comba Pick / Salto (m)", value=1.5, step=0.5)
 
 # ==========================================
 # 4. ESTADO VACÍO vs PROYECTO CARGADO
@@ -629,6 +627,7 @@ else:
             "system": sis,
             "rack": rk,
             "desembarco": DESEMBARCO_PLOMO,
+            "dropT": 1.0,
             "cajas": cajas,
             "modelo": str(mat),
             "modo": modo_real,
@@ -695,7 +694,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (CON CAJETINES FF EN NL8)
+# 5. VISOR 3D CENTRALIZADO (TRUSSES MODULARES RECTO / L / U + MOTORES SIMÉTRICOS)
 # ==========================================
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -720,33 +719,40 @@ html_threejs = f"""
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
   body {{ background: #141820; color: #f0f4f8; overflow: hidden; }}
-  #container {{ position: relative; width: 100vw; height: 760px; }}
+  #container {{ position: relative; width: 100vw; height: 780px; }}
   canvas {{ display: block; width: 100%; height: 100%; }}
   .hud {{
-    position: absolute; background: rgba(20, 24, 32, 0.90);
+    position: absolute; background: rgba(20, 24, 32, 0.92);
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 440px; line-height: 1.45; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 460px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
-  #hud-selected {{ bottom: 12px; left: 12px; width: 330px; display: none; line-height: 1.5; }}
+  #hud-selected {{ bottom: 12px; left: 12px; width: 365px; max-height: 440px; overflow-y: auto; display: none; line-height: 1.45; }}
   #hud-table {{ bottom: 12px; right: 12px; max-width: 650px; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
-    border-radius: 5px; padding: 5px 9px; cursor: pointer; font-size: 11px; font-weight: 600;
+    border-radius: 5px; padding: 4px 8px; cursor: pointer; font-size: 11px; font-weight: 600;
   }}
   button:hover {{ background: #374660; }}
   button.primary {{ background: #0284c7; border-color: #38bdf8; }}
   button.primary:hover {{ background: #0369a1; }}
+  button.truss-btn {{ background: #6d28d9; border-color: #a78bfa; }}
+  button.truss-btn:hover {{ background: #5b21b6; }}
+  button.active {{ background: #0ea5e9; border-color: #7dd3fc; }}
   button.success {{ background: #15803d; border-color: #4ade80; }}
   button.success:hover {{ background: #166534; }}
   button.danger {{ background: #991b1b; border-color: #f87171; }}
   button.danger:hover {{ background: #7f1d1d; }}
-  .btn-row {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }}
+  .btn-row {{ display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; align-items: center; }}
+  .ctrl-row {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 6px; padding-top: 5px; border-top: 1px solid rgba(255,255,255,0.08); }}
+  .pill {{ display: inline-block; padding: 1px 6px; border-radius: 4px; background: #334155; font-size: 11px; font-weight: 600; }}
+  .warn-txt {{ color: #fbbf24; font-weight: 600; font-size: 11px; }}
   select {{
     background: #1e293b; color: #fff; border: 1px solid #475569;
     border-radius: 5px; padding: 4px 6px; font-size: 11px; margin-top: 6px; width: 100%;
   }}
+  input[type=range] {{ width: 100%; margin-top: 4px; accent-color: #a78bfa; }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 11px; }}
   th, td {{ text-align: left; padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.1); }}
   th {{ color: #9fb3c8; font-weight: 600; }}
@@ -765,8 +771,8 @@ html_threejs = f"""
 <div id="container">
   <div id="hud-help" class="hud">
     <b>Trabajo en 3D:</b><br>
-    • <b>Clic en un cable</b> → crear <span style="color:#f1c40f;">Motor Pick</span>, unir a uno existente o volver a plomo.<br>
-    • <b>Clic en <span style="color:#ff5c5c;">Touring</span>, <span style="color:#f1c40f;">Pick</span> o <span style="color:#22d3ee;">Cajetín FF</span></b> → arrastrar con las flechas.<br>
+    • <b>Clic en un cable</b> → crear <span style="color:#c4b5fd;">Truss</span> (Recto/L/U), <span style="color:#f1c40f;">Motor Pick</span> o volver a plomo.<br>
+    • <b>Clic en <span style="color:#ff5c5c;">Touring</span>, <span style="color:#c4b5fd;">Truss</span>, <span style="color:#f1c40f;">Pick</span> o <span style="color:#22d3ee;">Cajetín FF</span></b> → mover y configurar.<br>
     • <b>Cables:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
       <span style="color:#fb923c;">■ NLT8</span> &nbsp;
@@ -879,8 +885,10 @@ DATA.meshes.forEach((m) => {{
 const draggableMeshes = [];
 const rackObjects = {{}};
 const pickObjects = {{}};
+const trussObjects = {{}};
 const cajetinObjects = {{}};
 let pickCounter = 1;
+let trussCounter = 1;
 let selectedRunEntry = null;
 
 // --- 3. TOURING RACKS ---
@@ -923,7 +931,186 @@ function createPickMesh(name, posThree) {{
   return pickGroup;
 }}
 
-// --- 5. CAJETINES NL8 DE FRONTFILL (ARRASTRABLES EN CIAN) ---
+// --- 5. TRUSSES MODULARES (RECTO / L / U + MÓDULOS 0.5/1/2/3/4m + MOTORES SIMÉTRICOS) ---
+function descomponerModulosTruss(metros) {{
+  const mods = [4, 3, 2, 1, 0.5];
+  let rem = Math.round(Math.max(1.0, metros) * 2);
+  const res = {{}};
+  for (const m of mods) {{
+    const step = Math.round(m * 2);
+    const cnt = Math.floor(rem / step);
+    if (cnt > 0) {{
+      res[m] = cnt;
+      rem -= cnt * step;
+    }}
+  }}
+  return res;
+}}
+
+function textoModulosTruss(trussCfg) {{
+  const segs = getTrussSegmentLengths(trussCfg);
+  const totalMods = {{}};
+  segs.forEach(len => {{
+    const d = descomponerModulosTruss(len);
+    Object.entries(d).forEach(([k, v]) => {{ totalMods[k] = (totalMods[k] || 0) + v; }});
+  }});
+  const parts = [4, 3, 2, 1, 0.5]
+    .filter(m => totalMods[m])
+    .map(m => `${{totalMods[m]}}×${{m}}m`);
+  const corners = trussCfg.shape === 'L' ? 1 : (trussCfg.shape === 'U' ? 2 : 0);
+  if (corners > 0) parts.push(`${{corners}}×Dado 90°`);
+  return {{ text: parts.join(' + '), mods: totalMods, corners }};
+}}
+
+function getTrussSegmentLengths(cfg) {{
+  if (cfg.shape === 'L') return [cfg.lenA, cfg.lenB];
+  if (cfg.shape === 'U') return [cfg.lenA, cfg.lenB, cfg.lenC];
+  return [cfg.lenA];
+}}
+
+function getTrussLocalPoints(cfg) {{
+  const d = cfg.turnDir || 1;
+  const p0 = new THREE.Vector3(0, 0, 0);
+  const p1 = new THREE.Vector3(0, 0, -cfg.lenA);
+  if (cfg.shape === 'I') return [p0, p1];
+  const p2 = new THREE.Vector3(d * cfg.lenB, 0, -cfg.lenA);
+  if (cfg.shape === 'L') return [p0, p1, p2];
+  const p3 = new THREE.Vector3(d * cfg.lenB, 0, -cfg.lenA + cfg.lenC);
+  return [p0, p1, p2, p3];
+}}
+
+function samplePointAlongPolyline(pts, distTarget) {{
+  let acc = 0;
+  for (let i = 0; i < pts.length - 1; i++) {{
+    const segLen = pts[i].distanceTo(pts[i + 1]);
+    if (acc + segLen >= distTarget - 1e-6 || i === pts.length - 2) {{
+      const t = segLen > 1e-6 ? Math.max(0, Math.min(1, (distTarget - acc) / segLen)) : 0;
+      return new THREE.Vector3().lerpVectors(pts[i], pts[i + 1], t);
+    }}
+    acc += segLen;
+  }}
+  return pts[pts.length - 1].clone();
+}}
+
+function getTrussWorldPoints(trussGroup) {{
+  trussGroup.updateMatrixWorld(true);
+  const localPts = getTrussLocalPoints(trussGroup.userData.cfg);
+  return localPts.map(p => p.clone().applyMatrix4(trussGroup.matrixWorld));
+}}
+
+function getTrussMotorDistances(cfg) {{
+  const totalLen = getTrussSegmentLengths(cfg).reduce((a, b) => a + b, 0);
+  const n = Math.max(2, cfg.motors);
+  const margin = Math.min(0.5, totalLen * 0.2);
+  const usable = Math.max(0.1, totalLen - 2 * margin);
+  const dists = [];
+  for (let i = 0; i < n; i++) {{
+    dists.push(margin + (usable * i) / (n - 1));
+  }}
+  return {{ dists, totalLen, spacing: usable / (n - 1) }};
+}}
+
+function rebuildTrussVisual(trussGroup) {{
+  const oldHits = trussGroup.userData.hitMeshes || [];
+  oldHits.forEach(m => {{
+    const idx = draggableMeshes.indexOf(m);
+    if (idx >= 0) draggableMeshes.splice(idx, 1);
+  }});
+  while (trussGroup.children.length > 0) {{
+    trussGroup.remove(trussGroup.children[0]);
+  }}
+
+  const cfg = trussGroup.userData.cfg;
+  const localPts = getTrussLocalPoints(cfg);
+  const hitMeshes = [];
+  const trussMat = new THREE.MeshStandardMaterial({{ color: 0x94a3b8, transparent: true, opacity: 0.38, roughness: 0.45 }});
+  const edgeMat = new THREE.LineBasicMaterial({{ color: 0xe2e8f0 }});
+  const cornerMat = new THREE.MeshStandardMaterial({{ color: 0x64748b, roughness: 0.4 }});
+
+  for (let i = 0; i < localPts.length - 1; i++) {{
+    const a = localPts[i], b = localPts[i + 1];
+    const dir = new THREE.Vector3().subVectors(b, a);
+    const len = dir.length();
+    const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5);
+
+    const geo = new THREE.BoxGeometry(0.40, 0.40, len);
+    const mesh = new THREE.Mesh(geo, trussMat);
+    mesh.position.copy(mid);
+    mesh.lookAt(b);
+    mesh.userData = {{ parentGroup: trussGroup }};
+    trussGroup.add(mesh);
+    hitMeshes.push(mesh);
+    draggableMeshes.push(mesh);
+
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat);
+    mesh.add(edges);
+
+    const nRings = Math.max(1, Math.floor(len));
+    for (let r = 1; r < nRings; r++) {{
+      const zLocal = -len / 2 + r;
+      const ringGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(0.40, 0.40, 0.01));
+      const ring = new THREE.LineSegments(ringGeo, new THREE.LineBasicMaterial({{ color: 0x94a3b8, transparent: true, opacity: 0.7 }}));
+      ring.position.z = zLocal;
+      mesh.add(ring);
+    }}
+  }}
+
+  for (let i = 1; i < localPts.length - 1; i++) {{
+    const cGeo = new THREE.BoxGeometry(0.44, 0.44, 0.44);
+    const cMesh = new THREE.Mesh(cGeo, cornerMat);
+    cMesh.position.copy(localPts[i]);
+    cMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(cGeo), new THREE.LineBasicMaterial({{ color: 0xffffff }})));
+    cMesh.userData = {{ parentGroup: trussGroup }};
+    trussGroup.add(cMesh);
+    hitMeshes.push(cMesh);
+    draggableMeshes.push(cMesh);
+  }}
+
+  const {{ dists }} = getTrussMotorDistances(cfg);
+  const motorMat = new THREE.MeshStandardMaterial({{ color: 0xfacc15, emissive: 0x422006 }});
+  const chainMat = new THREE.LineBasicMaterial({{ color: 0xfde047, transparent: true, opacity: 0.75 }});
+
+  dists.forEach(d => {{
+    const pM = samplePointAlongPolyline(localPts, d);
+    const mGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.34, 8);
+    const mMesh = new THREE.Mesh(mGeo, motorMat);
+    mMesh.position.set(pM.x, pM.y + 0.38, pM.z);
+    trussGroup.add(mMesh);
+
+    const chainPts = [
+      new THREE.Vector3(pM.x, pM.y + 0.2, pM.z),
+      new THREE.Vector3(pM.x, pM.y + 3.2, pM.z)
+    ];
+    trussGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(chainPts), chainMat));
+  }});
+
+  trussGroup.userData.hitMeshes = hitMeshes;
+}}
+
+function createTruss(name, posThree, side) {{
+  const grp = new THREE.Group();
+  grp.position.copy(posThree);
+  grp.userData = {{
+    type: 'truss',
+    name: name,
+    hitMeshes: [],
+    cfg: {{
+      shape: 'I',
+      lenA: 6.0,
+      lenB: 4.0,
+      lenC: 4.0,
+      turnDir: side === 'L' ? -1 : 1,
+      motors: 2,
+      rotDeg: 0
+    }}
+  }};
+  rebuildTrussVisual(grp);
+  scene.add(grp);
+  trussObjects[name] = grp;
+  return grp;
+}}
+
+// --- 6. CAJETINES NL8 DE FRONTFILL (ARRASTRABLES EN CIAN) ---
 const ffLines = [];
 let ffReportRows = [];
 
@@ -956,7 +1143,7 @@ if (DATA.frontfill && DATA.frontfill.enabled) {{
   }}
 }}
 
-// --- 6. ORÍGENES DE ARRAYS / SUBS ---
+// --- 7. ORÍGENES DE ARRAYS / SUBS ---
 const sysOrigins = {{}};
 DATA.systems.forEach((sys) => {{
   const origin3 = acToThree(sys.origin);
@@ -966,7 +1153,7 @@ DATA.systems.forEach((sys) => {{
   scene.add(origDot);
 }});
 
-// --- 7. TIRADAS DE ARRAYS / SUBS ---
+// --- 8. TIRADAS DE ARRAYS / SUBS ---
 const runEntries = [];
 const cableLines = [];
 
@@ -974,7 +1161,7 @@ DATA.runs.forEach((run, i) => {{
   const mat = new THREE.LineBasicMaterial({{ color: run.color }});
   const line = new THREE.Line(new THREE.BufferGeometry(), mat);
   scene.add(line);
-  const entry = {{ run, line, baseColor: run.color, offsetIdx: i, lastDist: 0, lastTotal: 0, lastTiro: '' }};
+  const entry = {{ run, line, baseColor: run.color, offsetIdx: i, lastDist: 0, lastTotal: 0, lastTiro: '', jumpDist: 0 }};
   line.userData = {{ runEntry: entry }};
   runEntries.push(entry);
   cableLines.push(line);
@@ -1000,6 +1187,40 @@ function medirPuntos(pts) {{
   let d = 0;
   for (let i = 0; i < pts.length - 1; i++) d += pts[i].distanceTo(pts[i + 1]);
   return d;
+}}
+
+function closestDistAlongPolyline(pts, target) {{
+  let bestD = Infinity, bestAlong = 0, bestPt = pts[0].clone(), acc = 0;
+  for (let i = 0; i < pts.length - 1; i++) {{
+    const a = pts[i], b = pts[i + 1];
+    const ab = new THREE.Vector3().subVectors(b, a);
+    const lenSq = ab.lengthSq();
+    const t = lenSq > 1e-8 ? Math.max(0, Math.min(1, new THREE.Vector3().subVectors(target, a).dot(ab) / lenSq)) : 0;
+    const proj = new THREE.Vector3().lerpVectors(a, b, t);
+    const dist = proj.distanceTo(target);
+    if (dist < bestD) {{
+      bestD = dist;
+      bestPt = proj;
+      bestAlong = acc + Math.sqrt(lenSq) * t;
+    }}
+    acc += Math.sqrt(lenSq);
+  }}
+  return {{ along: bestAlong, point: bestPt, dist: bestD, totalLen: acc }};
+}}
+
+function slicePolyline(pts, dStart, dEnd) {{
+  const reverse = dEnd < dStart;
+  const aD = Math.min(dStart, dEnd);
+  const bD = Math.max(dStart, dEnd);
+  const out = [samplePointAlongPolyline(pts, aD)];
+  let acc = 0;
+  for (let i = 0; i < pts.length - 1; i++) {{
+    acc += pts[i].distanceTo(pts[i + 1]);
+    if (acc > aD + 1e-4 && acc < bD - 1e-4) out.push(pts[i + 1].clone());
+  }}
+  out.push(samplePointAlongPolyline(pts, bD));
+  if (reverse) out.reverse();
+  return out;
 }}
 
 function dibujarLineaFF(pts, colorHex) {{
@@ -1034,31 +1255,26 @@ function actualizarFrontfill(tbody) {{
     const pC1 = c1Grp.position.clone(); pC1.y = Math.max(0.15, pC1.y);
     const pC2 = c2Grp.position.clone(); pC2.y = Math.max(0.15, pC2.y);
 
-    // 1) Troncal NL8: Touring -> Cajetín 1
     const ptsT1 = rutaOrtogonalSuelo(rPos, pC1, 0.08);
     dibujarLineaFF(ptsT1, '#2dd4bf');
     const dT1 = medirPuntos(ptsT1);
     const totT1 = dT1 + DATA.margenCoca;
-    const tiroT1 = redondearManguera(totT1);
     ffReportRows.push({{
       sys: 'Frontfill (Troncal 1)', mat: `${{ff.trunksCount}}× NL8 a Cajetín 1`, modo: 'Cajetín NL8',
       des: ff.caj1.name, rack: ff.rack, ch: ff.channels, cable: 'NL8', count: ff.trunksCount,
-      dist: dT1, total: totT1, tiro: tiroT1, bo: 0, color: '#2dd4bf'
+      dist: dT1, total: totT1, tiro: redondearManguera(totT1), bo: 0, color: '#2dd4bf'
     }});
 
-    // 2) Troncal NL8 Link: Cajetín 1 -> Cajetín 2
     const ptsT2 = rutaOrtogonalSuelo(pC1, pC2, 0.08);
     dibujarLineaFF(ptsT2, '#2dd4bf');
     const dT2 = medirPuntos(ptsT2);
     const totT2 = dT2 + 2.0;
-    const tiroT2 = redondearManguera(totT2);
     ffReportRows.push({{
       sys: 'Frontfill (Link Cajetines)', mat: 'NL8 Thru Caj1 → Caj2', modo: 'Cajetín NL8',
       des: ff.caj2.name, rack: ff.caj1.name, ch: ff.channels, cable: 'NL8', count: ff.trunksCount,
-      dist: dT2, total: totT2, tiro: tiroT2, bo: 0, color: '#2dd4bf'
+      dist: dT2, total: totT2, tiro: redondearManguera(totT2), bo: 0, color: '#2dd4bf'
     }});
 
-    // 3) Latiguillos NLT4 desde cada cajetín a sus cajas cercanas (simetría 1-N, 2-(N-1)...)
     const cajL = ff.caj1.side === 'L' ? {{ name: ff.caj1.name, pos: pC1 }} : {{ name: ff.caj2.name, pos: pC2 }};
     const cajR = ff.caj1.side === 'R' ? {{ name: ff.caj1.name, pos: pC1 }} : {{ name: ff.caj2.name, pos: pC2 }};
 
@@ -1071,18 +1287,16 @@ function actualizarFrontfill(tbody) {{
 
       const dB = medirPuntos(ptsB);
       const totB = dB + 1.5;
-      const tiroB = redondearManguera(totB);
       const chNum = esL ? (idx + 1) : (n - idx);
       const parTxt = (n - idx) !== (idx + 1) ? `Ch${{chNum}} (${{Math.min(idx+1, n-idx)}}-${{Math.max(idx+1, n-idx)}})` : `Ch${{chNum}} (Centro)`;
 
       ffReportRows.push({{
         sys: `FF ${{b.label}}`, mat: `${{ff.modelo}} · ${{parTxt}}`, modo: 'Simétrico',
         des: caj.name, rack: caj.name, ch: 1, cable: 'NLT4', count: 1,
-        dist: dB, total: totB, tiro: tiroB, bo: 0, color: '#e879f9'
+        dist: dB, total: totB, tiro: redondearManguera(totB), bo: 0, color: '#e879f9'
       }});
     }});
   }} else {{
-    // Modo Directo + Link NLT4 simétrico (ideal para 1-2 cajas o escenarios estrechos)
     for (let k = 0; k < mitad; k++) {{
       const bA = ff.boxes[k];
       const idxB = n - 1 - k;
@@ -1093,11 +1307,10 @@ function actualizarFrontfill(tbody) {{
       dibujarLineaFF(pts1, '#e879f9');
       const d1 = medirPuntos(pts1);
       const tot1 = d1 + DATA.margenCoca;
-      const tiro1 = redondearManguera(tot1);
       ffReportRows.push({{
         sys: `FF ${{bA.label}}`, mat: `${{ff.modelo}} · Ch${{k+1}}`, modo: 'Directo NLT4',
         des: 'A plomo', rack: ff.rack, ch: 1, cable: 'NLT4', count: 1,
-        dist: d1, total: tot1, tiro: tiro1, bo: 0, color: '#e879f9'
+        dist: d1, total: tot1, tiro: redondearManguera(tot1), bo: 0, color: '#e879f9'
       }});
 
       if (bB) {{
@@ -1106,11 +1319,10 @@ function actualizarFrontfill(tbody) {{
         dibujarLineaFF(pts2, '#e879f9');
         const d2 = medirPuntos(pts2);
         const tot2 = d2 + 1.5;
-        const tiro2 = redondearManguera(tot2);
         ffReportRows.push({{
           sys: `FF Link ${{bA.label}}→${{bB.label}}`, mat: `Link simétrico Ch${{k+1}}`, modo: 'Link NLT4',
           des: bA.label, rack: bA.label, ch: 0, cable: 'NLT4', count: 1,
-          dist: d2, total: tot2, tiro: tiro2, bo: 0, color: '#e879f9'
+          dist: d2, total: tot2, tiro: redondearManguera(tot2), bo: 0, color: '#e879f9'
         }});
       }}
     }}
@@ -1144,12 +1356,36 @@ function updateCablesAndTable() {{
     line.material.color.set(isSel ? '#ffffff' : entry.baseColor);
 
     const r = rkGroup.position;
-    const pickGroup = (run.desembarco && run.desembarco !== DATA.plomoLabel) ? pickObjects[run.desembarco] : null;
+    const pickGroup = (run.desembarco && pickObjects[run.desembarco]) ? pickObjects[run.desembarco] : null;
+    const trussGroup = (run.desembarco && trussObjects[run.desembarco]) ? trussObjects[run.desembarco] : null;
     const sep = ((offsetIdx % 5) - 2) * 0.05;
     const pts = [new THREE.Vector3(o.x + sep, o.y, o.z)];
+    entry.jumpDist = 0;
 
-    if (pickGroup) {{
+    if (trussGroup) {{
+      const wPts = getTrussWorldPoints(trussGroup);
+      const closest = closestDistAlongPolyline(wPts, o);
+      entry.jumpDist = Math.hypot(o.x - closest.point.x, o.z - closest.point.z);
+      const dropDist = closest.totalLen * (run.dropT !== undefined ? run.dropT : 1.0);
+      const trussPath = slicePolyline(wPts, closest.along, dropDist);
+
+      const entryPt = trussPath[0];
+      const midJump = new THREE.Vector3(
+        (o.x + entryPt.x) / 2 + sep,
+        Math.max(0.5, Math.min(o.y, entryPt.y) - Math.min(DATA.senoPick, entry.jumpDist * 0.35 + 0.3)),
+        (o.z + entryPt.z) / 2
+      );
+      pts.push(midJump);
+      trussPath.forEach(tp => pts.push(new THREE.Vector3(tp.x + sep, tp.y - 0.22, tp.z)));
+
+      const exitPt = trussPath[trussPath.length - 1];
+      pts.push(new THREE.Vector3(exitPt.x + sep, 0.05, exitPt.z));
+      pts.push(new THREE.Vector3(r.x + sep, 0.05, exitPt.z));
+      pts.push(new THREE.Vector3(r.x + sep, 0.05, r.z));
+      pts.push(new THREE.Vector3(r.x + sep, Math.max(0.5, r.y + 0.5), r.z));
+    }} else if (pickGroup) {{
       const p = pickGroup.position;
+      entry.jumpDist = Math.hypot(o.x - p.x, o.z - p.z);
       const mid = new THREE.Vector3(
         (o.x + p.x) / 2 + sep,
         Math.max(0.5, Math.min(o.y, p.y) - DATA.senoPick),
@@ -1178,7 +1414,8 @@ function updateCablesAndTable() {{
 
     const cableShort = run.cableType.split(' (')[0];
     const boTxt = run.breakouts > 0 ? ` + ${{run.breakouts}}×BO` : '';
-    const desShort = pickGroup ? run.desembarco : 'A plomo';
+    const desShort = (pickGroup || trussGroup) ? run.desembarco : 'A plomo';
+    const warnBridge = entry.jumpDist > 4.0 ? ` <span class="warn-txt" title="Puente > 4m">⚠️${{entry.jumpDist.toFixed(1)}}m</span>` : '';
 
     const tr = document.createElement('tr');
     tr.style.cursor = 'pointer';
@@ -1186,7 +1423,7 @@ function updateCablesAndTable() {{
     tr.innerHTML = `
       <td><span style="color:${{entry.baseColor}}">●</span> ${{run.system}}</td>
       <td>${{run.modelo}}</td>
-      <td>${{desShort}}</td>
+      <td>${{desShort}}${{warnBridge}}</td>
       <td>${{run.rack}}</td>
       <td>${{dist.toFixed(1)}}m</td>
       <td><span class="badge">${{run.cableCount}}× ${{cableShort}} ${{tiro}}${{boTxt}}</span></td>
@@ -1204,20 +1441,19 @@ function selectCableEntry(entry) {{
   updateCablesAndTable();
 }}
 
+// --- ACCIONES DE CABLE (PICK / TRUSS / PLOMO) ---
 window.crearNuevoPickParaSeleccion = () => {{
   if (!selectedRunEntry) return;
   const sysName = selectedRunEntry.run.system;
   const o = sysOrigins[sysName];
   const lado = o.x < 0 ? 'L' : 'R';
   const pickName = `Pick ${{lado}}${{pickCounter++}}`;
-  const pos3 = new THREE.Vector3(o.x, Math.max(1.5, o.y - 0.5), o.z - 2.2);
+  const pos3 = new THREE.Vector3(o.x, Math.max(1.5, o.y - 0.5), o.z - 2.0);
   const newPick = createPickMesh(pickName, pos3);
 
   const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
   runEntries.forEach(e => {{
-    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
-      e.run.desembarco = pickName;
-    }}
+    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) e.run.desembarco = pickName;
   }});
 
   selectedRunEntry = null;
@@ -1225,14 +1461,48 @@ window.crearNuevoPickParaSeleccion = () => {{
   updateCablesAndTable();
 }};
 
-window.asignarPickExistente = (pickName) => {{
-  if (!selectedRunEntry || !pickName) return;
+window.crearNuevoTrussParaSeleccion = () => {{
+  if (!selectedRunEntry) return;
+  const sysName = selectedRunEntry.run.system;
+  const o = sysOrigins[sysName];
+  const lado = o.x < 0 ? 'L' : 'R';
+  const trussName = `Truss ${{lado}}${{trussCounter++}}`;
+  const pos3 = new THREE.Vector3(o.x, Math.max(2.0, o.y + 0.2), o.z - 1.5);
+  const newTruss = createTruss(trussName, pos3, lado);
+
+  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
+  runEntries.forEach(e => {{
+    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
+      e.run.desembarco = trussName;
+      e.run.dropT = 1.0;
+    }}
+  }});
+
+  selectedRunEntry = null;
+  transform.attach(newTruss);
+  updateCablesAndTable();
+}};
+
+window.asignarDesembarcoExistente = (targetName) => {{
+  if (!selectedRunEntry || !targetName) return;
   const sysName = selectedRunEntry.run.system;
   const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
   runEntries.forEach(e => {{
     if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
-      e.run.desembarco = pickName;
+      e.run.desembarco = targetName;
+      if (trussObjects[targetName]) e.run.dropT = 1.0;
     }}
+  }});
+  updateCablesAndTable();
+}};
+
+window.cambiarPuntoBajadaCable = (valPct) => {{
+  if (!selectedRunEntry) return;
+  const sysName = selectedRunEntry.run.system;
+  const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
+  const t = Math.max(0, Math.min(1, parseFloat(valPct) / 100));
+  runEntries.forEach(e => {{
+    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) e.run.dropT = t;
   }});
   updateCablesAndTable();
 }};
@@ -1242,10 +1512,67 @@ window.volverAPlomoSeleccion = () => {{
   const sysName = selectedRunEntry.run.system;
   const soloEsta = document.getElementById('chk-solo-tirada')?.checked;
   runEntries.forEach(e => {{
-    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) {{
-      e.run.desembarco = DATA.plomoLabel;
-    }}
+    if (soloEsta ? (e === selectedRunEntry) : (e.run.system === sysName)) e.run.desembarco = DATA.plomoLabel;
   }});
+  updateCablesAndTable();
+}};
+
+// --- ACCIONES DE EDICIÓN DE TRUSS ---
+window.setTrussShape = (shape) => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  obj.userData.cfg.shape = shape;
+  rebuildTrussVisual(obj);
+  updateCablesAndTable();
+}};
+
+window.stepTrussLen = (field, delta) => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  const cur = obj.userData.cfg[field];
+  obj.userData.cfg[field] = Math.max(1.0, Math.round((cur + delta) * 2) / 2);
+  rebuildTrussVisual(obj);
+  updateCablesAndTable();
+}};
+
+window.stepTrussMotors = (delta) => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  obj.userData.cfg.motors = Math.max(2, Math.min(12, obj.userData.cfg.motors + delta));
+  rebuildTrussVisual(obj);
+  updateCablesAndTable();
+}};
+
+window.rotarTruss = (deltaDeg) => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  obj.userData.cfg.rotDeg = (obj.userData.cfg.rotDeg + deltaDeg + 360) % 360;
+  obj.rotation.y = THREE.MathUtils.degToRad(obj.userData.cfg.rotDeg);
+  updateCablesAndTable();
+}};
+
+window.voltearTruss = () => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  obj.userData.cfg.turnDir = -(obj.userData.cfg.turnDir || 1);
+  rebuildTrussVisual(obj);
+  updateCablesAndTable();
+}};
+
+window.eliminarTrussSeleccionado = () => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  const tName = obj.userData.name;
+  runEntries.forEach(e => {{
+    if (e.run.desembarco === tName) e.run.desembarco = DATA.plomoLabel;
+  }});
+  transform.detach();
+  (obj.userData.hitMeshes || []).forEach(m => {{
+    const idx = draggableMeshes.indexOf(m);
+    if (idx >= 0) draggableMeshes.splice(idx, 1);
+  }});
+  scene.remove(obj);
+  delete trussObjects[tName];
   updateCablesAndTable();
 }};
 
@@ -1280,7 +1607,6 @@ function updateSelectedHUD() {{
       box.style.display = 'block';
       box.innerHTML = `
         <b>📦 ${{obj.userData.name}}</b> (NL8 In/Thru → 4× NLT4)<br>
-        <span style="color:#9fb3c8;">Arrastra para ajustar los tiros de Frontfill.</span><br>
         <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
       `;
     }} else if (obj.userData.type === 'pick') {{
@@ -1294,6 +1620,58 @@ function updateSelectedHUD() {{
           <button class="danger" onclick="eliminarPickSeleccionado()">🗑️ Eliminar Pick</button>
         </div>
       `;
+    }} else if (obj.userData.type === 'truss') {{
+      const cfg = obj.userData.cfg;
+      const infoM = getTrussMotorDistances(cfg);
+      const despiece = textoModulosTruss(cfg);
+      const conectados = [...new Set(runEntries.filter(e => e.run.desembarco === obj.userData.name).map(e => e.run.system))].join(', ') || 'Ninguno';
+
+      const lenRow = (label, field, val) => `
+        <div class="ctrl-row">
+          <span>${{label}}: <b>${{val.toFixed(1)}} m</b></span>
+          <span>
+            <button onclick="stepTrussLen('${{field}}', -1.0)">-1m</button>
+            <button onclick="stepTrussLen('${{field}}', -0.5)">-0.5</button>
+            <button onclick="stepTrussLen('${{field}}', 0.5)">+0.5</button>
+            <button onclick="stepTrussLen('${{field}}', 1.0)">+1m</button>
+          </span>
+        </div>
+      `;
+
+      box.style.display = 'block';
+      box.innerHTML = `
+        <b>🏗️ ${{obj.userData.name}}</b> <span class="pill">${{infoM.totalLen.toFixed(1)}} m</span><br>
+        <span style="color:#c4b5fd;">Despiece:</span> ${{despiece.text}}<br>
+        <span style="color:#9fb3c8;">Sistemas:</span> ${{conectados}}
+
+        <div class="ctrl-row">
+          <span>Forma:</span>
+          <span>
+            <button class="${{cfg.shape === 'I' ? 'active' : ''}}" onclick="setTrussShape('I')">Recto</button>
+            <button class="${{cfg.shape === 'L' ? 'active' : ''}}" onclick="setTrussShape('L')">En L</button>
+            <button class="${{cfg.shape === 'U' ? 'active' : ''}}" onclick="setTrussShape('U')">En U</button>
+            ${{cfg.shape !== 'I' ? '<button onclick="voltearTruss()" title="Voltear giro L/U">⇄</button>' : ''}}
+            <button onclick="rotarTruss(90)" title="Girar 90°">↻90°</button>
+          </span>
+        </div>
+
+        ${{lenRow('Tramo A', 'lenA', cfg.lenA)}}
+        ${{cfg.shape !== 'I' ? lenRow('Tramo B', 'lenB', cfg.lenB) : ''}}
+        ${{cfg.shape === 'U' ? lenRow('Tramo C', 'lenC', cfg.lenC) : ''}}
+
+        <div class="ctrl-row">
+          <span>⛓️ Motores: <b>${{cfg.motors}}</b> <span style="color:#9fb3c8;">(vano ${{infoM.spacing.toFixed(1)}}m)</span></span>
+          <span>
+            <button onclick="stepTrussMotors(-1)">- Motor</button>
+            <button class="primary" onclick="stepTrussMotors(1)">+ Motor</button>
+          </span>
+        </div>
+        <div style="font-size:10px; color:#9fb3c8; margin-top:3px;">Extremos a 50 cm · Extras simétricos · Inicio X:${{ac[0].toFixed(1)}} Y:${{ac[1].toFixed(1)}} Z:${{ac[2].toFixed(1)}}</div>
+
+        <div class="btn-row">
+          <button class="danger" onclick="eliminarTrussSeleccionado()">🗑️ Eliminar Truss</button>
+        </div>
+      `;
     }}
     return;
   }}
@@ -1301,25 +1679,45 @@ function updateSelectedHUD() {{
   if (selectedRunEntry) {{
     const r = selectedRunEntry.run;
     const picksDisponibles = Object.keys(pickObjects);
+    const trussesDisponibles = Object.keys(trussObjects);
     let selHtml = '';
-    if (picksDisponibles.length > 0) {{
-      const opts = picksDisponibles.map(p => `<option value="${{p}}" ${{r.desembarco === p ? 'selected' : ''}}>${{p}}</option>`).join('');
-      selHtml = `<select onchange="asignarPickExistente(this.value)"><option value="">— Unir a Motor Pick existente —</option>${{opts}}</select>`;
+    if (trussesDisponibles.length > 0 || picksDisponibles.length > 0) {{
+      const optsT = trussesDisponibles.map(t => `<option value="${{t}}" ${{r.desembarco === t ? 'selected' : ''}}>🏗️ ${{t}}</option>`).join('');
+      const optsP = picksDisponibles.map(p => `<option value="${{p}}" ${{r.desembarco === p ? 'selected' : ''}}>⛓️ ${{p}}</option>`).join('');
+      selHtml = `<select onchange="asignarDesembarcoExistente(this.value)"><option value="">— Unir a Truss o Pick existente —</option>${{optsT}}${{optsP}}</select>`;
     }}
+
+    let dropHtml = '';
+    if (trussObjects[r.desembarco]) {{
+      const pct = Math.round((r.dropT !== undefined ? r.dropT : 1.0) * 100);
+      dropHtml = `
+        <div style="margin-top:6px;">
+          <span style="color:#c4b5fd;">Punto de bajada en Truss: <b>${{pct}}%</b></span>
+          <input type="range" min="0" max="100" step="5" value="${{pct}}" oninput="cambiarPuntoBajadaCable(this.value)">
+        </div>
+      `;
+    }}
+
+    const warnTxt = selectedRunEntry.jumpDist > 4.0
+      ? `<div class="warn-txt">⚠️ Salto aéreo de ${{selectedRunEntry.jumpDist.toFixed(1)}} m (&gt; 4 m recomendados)</div>`
+      : '';
 
     box.style.display = 'block';
     box.innerHTML = `
       <b>🔌 ${{r.system}}</b> (${{r.modelo}} · ${{r.modo}})<br>
       <span style="color:#9fb3c8;">Tirada:</span> ${{r.cableCount}}× ${{r.cableType.split(' (')[0]}} → ${{r.rack}}<br>
-      <span style="color:#9fb3c8;">Desembarco:</span> <b>${{r.desembarco}}</b><br>
+      <span style="color:#9fb3c8;">Desembarco:</span> <b>${{r.desembarco}}</b>
+      ${{warnTxt}}
       <label style="font-size:11px; color:#cbd5e1; display:block; margin-top:4px;">
         <input type="checkbox" id="chk-solo-tirada"> Aplicar solo a esta tirada
       </label>
       <div class="btn-row">
-        <button class="primary" onclick="crearNuevoPickParaSeleccion()">+ Nuevo Motor Pick</button>
+        <button class="truss-btn" onclick="crearNuevoTrussParaSeleccion()">+ Nuevo Truss</button>
+        <button class="primary" onclick="crearNuevoPickParaSeleccion()">+ Motor Pick</button>
         <button onclick="volverAPlomoSeleccion()">⬇️ A plomo</button>
       </div>
       ${{selHtml}}
+      ${{dropHtml}}
     `;
     return;
   }}
@@ -1359,6 +1757,16 @@ window.exportReportCSV = () => {{
     resumenCarga[key] = (resumenCarga[key] || 0) + r.count;
   }});
 
+  const trussModsTotal = {{}};
+  let totalCorners = 0;
+  let totalTrussMotors = 0;
+  Object.values(trussObjects).forEach(grp => {{
+    const d = textoModulosTruss(grp.userData.cfg);
+    Object.entries(d.mods).forEach(([m, cnt]) => {{ trussModsTotal[m] = (trussModsTotal[m] || 0) + cnt; }});
+    totalCorners += d.corners;
+    totalTrussMotors += grp.userData.cfg.motors;
+  }});
+
   lines.push('');
   lines.push('=== RESUMEN DE CARGA ===');
   lines.push('Material;Cantidad');
@@ -1368,6 +1776,33 @@ window.exportReportCSV = () => {{
   if (nCajetines > 0) lines.push(`Cajetín NL8 (In/Thru -> 4xNLT4);${{nCajetines * (DATA.frontfill?.trunksCount || 1)}}`);
   const nPicks = Object.keys(pickObjects).length;
   if (nPicks > 0) lines.push(`Motores Cable Pick;${{nPicks}}`);
+  [4, 3, 2, 1, 0.5].forEach(m => {{
+    if (trussModsTotal[m]) lines.push(`Truss Modulo ${{m}}m;${{trussModsTotal[m]}}`);
+  }});
+  if (totalCorners > 0) lines.push(`Truss Dado Esquina 90 grados;${{totalCorners}}`);
+  if (totalTrussMotors > 0) lines.push(`Motores Truss;${{totalTrussMotors}}`);
+
+  if (Object.keys(trussObjects).length > 0) {{
+    lines.push('');
+    lines.push('=== DETALLE DE TRUSSES Y MOTORES (RIGGING) ===');
+    lines.push('Truss;Forma;Longitud Total (m);Despiece Modulos;Motores;Vano entre Motores (m);Punto Motor;X Fondo (m);Y Ancho (m);Z Altura (m)');
+    Object.entries(trussObjects).forEach(([name, grp]) => {{
+      const cfg = grp.userData.cfg;
+      const wPts = getTrussWorldPoints(grp);
+      const infoM = getTrussMotorDistances(cfg);
+      const despiece = textoModulosTruss(cfg);
+      const formaTxt = cfg.shape === 'I' ? 'Recto' : (cfg.shape === 'L' ? 'En L' : 'En U');
+      infoM.dists.forEach((d, idxM) => {{
+        const pW = samplePointAlongPolyline(wPts, d);
+        const ac = threeToAc(pW);
+        lines.push([
+          name, formaTxt, infoM.totalLen.toFixed(1), despiece.text, cfg.motors,
+          infoM.spacing.toFixed(2), `Motor ${{idxM + 1}} (${{d.toFixed(2)}}m)`,
+          ac[0].toFixed(2), ac[1].toFixed(2), ac[2].toFixed(2)
+        ].join(';'));
+      }});
+    }});
+  }}
 
   lines.push('');
   lines.push('=== POSICIONES FINALES 3D (ARRAYCALC X,Y,Z) ===');
@@ -1477,4 +1912,4 @@ animate();
 </html>
 """
 
-components.html(html_threejs, height=770, scrolling=False)
+components.html(html_threejs, height=790, scrolling=False)
