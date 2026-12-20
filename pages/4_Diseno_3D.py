@@ -206,7 +206,6 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
         es_sub_capa = "sub" in capa.lower()
         es_point_capa = (not es_frame) and (not es_volado_capa) and (not es_sub_capa)
 
-        # Extraer cada caja individual de Frontfill / PointSource (ordenadas de L a R por Y)
         if es_point_capa:
             grupos_ff = agrupar_arrays_por_vertices(caras, umbral_m=0.15)
             for g in grupos_ff:
@@ -285,7 +284,6 @@ def parsear_dxf_arraycalc(contenido_texto, separar_suelo=False):
                 "mean_x": round(ox, 2),
             })
 
-    # Ordenar cajas de Frontfill de izquierda (Y más negativo) a derecha (Y más positivo)
     ff_boxes.sort(key=lambda b: b["pos"][1])
     for idx_ff, b in enumerate(ff_boxes):
         b["label"] = f"FF{idx_ff + 1}"
@@ -366,7 +364,7 @@ def generar_touring_desde_csv(total_etapas):
 
 
 def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
-    """Bautiza arrays y subs del DXF con el CSV y devuelve también info del Frontfill."""
+    """Bautiza arrays y subs del DXF con el CSV y prioriza LK25 en volados con >4 ch."""
     sistemas = [dict(s) for s in sistemas_dxf]
     racks_l = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if float(r["Y"]) < 0]
     racks_r = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if float(r["Y"]) >= 0]
@@ -451,10 +449,12 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
                     modo_fila = modo_linkables_auto if linkable else "1 caja/vía (Fijo)"
                     ch_req = math.ceil(n_cajas_lado / 2) * ch_c if modo_fila == "Link x2" else n_cajas_lado * ch_c
 
-                    if tipo == "array" and not g["es_sub"]:
+                    # Regla: en cualquier sistema volado que supere 4 ch (ej. 8 KSL/XSL = 8 ch),
+                    # priorizamos LK25 (12 ch) antes que tirar varios NLT8.
+                    if tipo == "array":
                         cable_sug = "LK25 (12 ch)" if ch_req > 4 else "NLT8 (4 ch)"
                     else:
-                        cable_sug = "NLT8 (4 ch)" if tipo == "array" else "NLT8 + BO 2xNLT4 (4 ch)"
+                        cable_sug = "NLT8 + BO 2xNLT4 (4 ch)"
 
                     filas.append({
                         "Sistema": nom_sistema,
@@ -560,7 +560,7 @@ else:
         nombres_racks = [r["name"] for r in racks_list] if racks_list else ["Touring L1"]
 
         with c_pt:
-            st.caption("**Arrays y Subs** (KSL, XSL y XSL-SUB linkables; GSL, SL-SUB y KSL-SUB fijos a 1 caja/vía):")
+            st.caption("**Arrays y Subs** (KSL, XSL y XSL-SUB linkables; GSL, SL-SUB y KSL-SUB fijos; >4 ch en volados prioriza LK25):")
             df_tiradas_edit = st.data_editor(
                 st.session_state.df_tiradas_v4,
                 num_rows="dynamic",
@@ -695,7 +695,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (CON CAJETINES FF ARRASTRABLES)
+# 5. VISOR 3D CENTRALIZADO (CON CAJETINES FF EN NL8)
 # ==========================================
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -727,7 +727,7 @@ html_threejs = f"""
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 420px; line-height: 1.45; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 440px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
   #hud-selected {{ bottom: 12px; left: 12px; width: 330px; display: none; line-height: 1.5; }}
   #hud-table {{ bottom: 12px; right: 12px; max-width: 650px; }}
@@ -770,6 +770,7 @@ html_threejs = f"""
     • <b>Cables:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
       <span style="color:#fb923c;">■ NLT8</span> &nbsp;
+      <span style="color:#2dd4bf;">■ NL8</span> &nbsp;
       <span style="color:#4ade80;">■ NLT8+BO</span> &nbsp;
       <span style="color:#e879f9;">■ NLT4</span>
   </div>
@@ -1035,26 +1036,26 @@ function actualizarFrontfill(tbody) {{
 
     // 1) Troncal NL8: Touring -> Cajetín 1
     const ptsT1 = rutaOrtogonalSuelo(rPos, pC1, 0.08);
-    dibujarLineaFF(ptsT1, '#fb923c');
+    dibujarLineaFF(ptsT1, '#2dd4bf');
     const dT1 = medirPuntos(ptsT1);
     const totT1 = dT1 + DATA.margenCoca;
     const tiroT1 = redondearManguera(totT1);
     ffReportRows.push({{
       sys: 'Frontfill (Troncal 1)', mat: `${{ff.trunksCount}}× NL8 a Cajetín 1`, modo: 'Cajetín NL8',
       des: ff.caj1.name, rack: ff.rack, ch: ff.channels, cable: 'NL8', count: ff.trunksCount,
-      dist: dT1, total: totT1, tiro: tiroT1, bo: 0, color: '#fb923c'
+      dist: dT1, total: totT1, tiro: tiroT1, bo: 0, color: '#2dd4bf'
     }});
 
     // 2) Troncal NL8 Link: Cajetín 1 -> Cajetín 2
     const ptsT2 = rutaOrtogonalSuelo(pC1, pC2, 0.08);
-    dibujarLineaFF(ptsT2, '#fb923c');
+    dibujarLineaFF(ptsT2, '#2dd4bf');
     const dT2 = medirPuntos(ptsT2);
     const totT2 = dT2 + 2.0;
     const tiroT2 = redondearManguera(totT2);
     ffReportRows.push({{
       sys: 'Frontfill (Link Cajetines)', mat: 'NL8 Thru Caj1 → Caj2', modo: 'Cajetín NL8',
       des: ff.caj2.name, rack: ff.caj1.name, ch: ff.channels, cable: 'NL8', count: ff.trunksCount,
-      dist: dT2, total: totT2, tiro: tiroT2, bo: 0, color: '#fb923c'
+      dist: dT2, total: totT2, tiro: tiroT2, bo: 0, color: '#2dd4bf'
     }});
 
     // 3) Latiguillos NLT4 desde cada cajetín a sus cajas cercanas (simetría 1-N, 2-(N-1)...)
