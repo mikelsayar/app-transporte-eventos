@@ -694,7 +694,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (TRUSSES ENCADENABLES, GIRO LIBRE Y MOTORES EN ESQUINAS)
+# 5. VISOR 3D CENTRALIZADO (ALTURA INDEPENDIENTE POR MOTOR + SLIDERS FLUIDOS)
 # ==========================================
 payload = {
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
@@ -728,7 +728,7 @@ html_threejs = f"""
   }}
   #hud-help {{ top: 12px; left: 12px; max-width: 470px; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }}
-  #hud-selected {{ bottom: 12px; left: 12px; width: 380px; max-height: 490px; overflow-y: auto; display: none; line-height: 1.45; }}
+  #hud-selected {{ bottom: 12px; left: 12px; width: 390px; max-height: 520px; overflow-y: auto; display: none; line-height: 1.45; }}
   #hud-table {{ bottom: 12px; right: 12px; max-width: 650px; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
@@ -752,7 +752,7 @@ html_threejs = f"""
     background: #1e293b; color: #fff; border: 1px solid #475569;
     border-radius: 5px; padding: 4px 6px; font-size: 11px; margin-top: 6px; width: 100%;
   }}
-  input[type=range] {{ width: 100%; margin-top: 4px; accent-color: #a78bfa; }}
+  input[type=range] {{ width: 100%; margin-top: 4px; accent-color: #a78bfa; cursor: pointer; }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 11px; }}
   th, td {{ text-align: left; padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.1); }}
   th {{ color: #9fb3c8; font-weight: 600; }}
@@ -772,7 +772,7 @@ html_threejs = f"""
   <div id="hud-help" class="hud">
     <b>Trabajo en 3D:</b><br>
     • <b>Clic en un cable</b> → crear/encadenar <span style="color:#c4b5fd;">Trusses</span>, <span style="color:#f1c40f;">Pick</span> o volver a plomo.<br>
-    • <b>Clic en <span style="color:#c4b5fd;">Truss</span></b> → giro libre (0°–359°), Recto/L/U, motores y encadenar otro tramo.<br>
+    • <b>Clic en <span style="color:#c4b5fd;">Truss</span></b> → giro deslizante, altura Z independiente por motor, Recto/L/U y encadenar.<br>
     • <b>Cables:</b>
       <span style="color:#38bdf8;">■ LK25</span> &nbsp;
       <span style="color:#fb923c;">■ NLT8</span> &nbsp;
@@ -931,7 +931,7 @@ function createPickMesh(name, posThree) {{
   return pickGroup;
 }}
 
-// --- 5. TRUSSES MODULARES (RECTO / L / U + MOTORES EN ESQUINAS + GIRO LIBRE) ---
+// --- 5. TRUSSES MODULARES (ALTURAS INDEPENDIENTES POR MOTOR + GIRO FLUIDO) ---
 function descomponerModulosTruss(metros) {{
   const mods = [4, 3, 2, 1, 0.5];
   let rem = Math.round(Math.max(1.0, metros) * 2);
@@ -968,14 +968,27 @@ function textoModulosTruss(trussCfg) {{
   return {{ text: parts.join(' + '), mods: totalMods, corners }};
 }}
 
+function clampDz(dz, segLen) {{
+  const lim = Math.max(0.2, segLen - 0.35);
+  return Math.max(-lim, Math.min(lim, dz));
+}}
+
 function getTrussLocalPoints(cfg) {{
   const d = cfg.turnDir || 1;
+  const dz1 = clampDz(cfg.dz1 || 0, cfg.lenA);
+  const hA = Math.sqrt(Math.max(0.1, cfg.lenA * cfg.lenA - dz1 * dz1));
   const p0 = new THREE.Vector3(0, 0, 0);
-  const p1 = new THREE.Vector3(0, 0, -cfg.lenA);
+  const p1 = new THREE.Vector3(0, dz1, -hA);
   if (cfg.shape === 'I') return [p0, p1];
-  const p2 = new THREE.Vector3(d * cfg.lenB, 0, -cfg.lenA);
+
+  const dz2 = dz1 + clampDz((cfg.dz2 || 0) - dz1, cfg.lenB);
+  const hB = Math.sqrt(Math.max(0.1, cfg.lenB * cfg.lenB - (dz2 - dz1) * (dz2 - dz1)));
+  const p2 = new THREE.Vector3(d * hB, dz2, -hA);
   if (cfg.shape === 'L') return [p0, p1, p2];
-  const p3 = new THREE.Vector3(d * cfg.lenB, 0, -cfg.lenA + cfg.lenC);
+
+  const dz3 = dz2 + clampDz((cfg.dz3 || 0) - dz2, cfg.lenC);
+  const hC = Math.sqrt(Math.max(0.1, cfg.lenC * cfg.lenC - (dz3 - dz2) * (dz3 - dz2)));
+  const p3 = new THREE.Vector3(d * hB, dz3, -hA + hC);
   return [p0, p1, p2, p3];
 }}
 
@@ -999,11 +1012,6 @@ function getTrussWorldPoints(trussGroup) {{
 }}
 
 function getTrussMotorInfo(cfg) {{
-  // Motores obligatorios:
-  //   Recto (I): 2 (a 50 cm de cada extremo)
-  //   En L:      3 (inicio 50 cm, esquina 90°, final 50 cm)
-  //   En U:      4 (inicio 50 cm, esquina 1, esquina 2, final 50 cm)
-  // Motores extra (cfg.extraMotors): se reparten simétricamente en el tramo con mayor vano.
   const segs = getTrussSegmentLengths(cfg);
   const spans = [];
   let acc = 0;
@@ -1044,13 +1052,7 @@ function getTrussMotorInfo(cfg) {{
   }}
 
   const minMotors = segs.length + 1;
-  return {{
-    dists,
-    totalLen: acc,
-    totalMotors: dists.length,
-    minMotors,
-    maxSpacing
-  }};
+  return {{ dists, totalLen: acc, totalMotors: dists.length, minMotors, maxSpacing }};
 }}
 
 function rebuildTrussVisual(trussGroup) {{
@@ -1111,6 +1113,7 @@ function rebuildTrussVisual(trussGroup) {{
   const infoM = getTrussMotorInfo(cfg);
   const motorMat = new THREE.MeshStandardMaterial({{ color: 0xfacc15, emissive: 0x422006 }});
   const chainMat = new THREE.LineBasicMaterial({{ color: 0xfde047, transparent: true, opacity: 0.75 }});
+  const topChainLocalY = Math.max(...localPts.map(p => p.y)) + 3.2;
 
   infoM.dists.forEach(d => {{
     const pM = samplePointAlongPolyline(localPts, d);
@@ -1121,7 +1124,7 @@ function rebuildTrussVisual(trussGroup) {{
 
     const chainPts = [
       new THREE.Vector3(pM.x, pM.y + 0.2, pM.z),
-      new THREE.Vector3(pM.x, pM.y + 3.2, pM.z)
+      new THREE.Vector3(pM.x, topChainLocalY, pM.z)
     ];
     trussGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(chainPts), chainMat));
   }});
@@ -1143,6 +1146,9 @@ function createTruss(name, posThree, side, lenA = 6.0, rotDeg = 0) {{
       lenA: lenA,
       lenB: 4.0,
       lenC: 4.0,
+      dz1: 0.0,
+      dz2: 0.0,
+      dz3: 0.0,
       turnDir: side === 'L' ? -1 : 1,
       extraMotors: 0,
       rotDeg: rotDeg
@@ -1391,7 +1397,7 @@ function getRouteLabel(route) {{
   return (route && route.length > 0) ? route.join(' → ') : 'A plomo';
 }}
 
-function updateCablesAndTable() {{
+function updateCablesAndTable(skipHudRebuild = false) {{
   const tbody = document.getElementById('cable-tbody');
   tbody.innerHTML = '';
 
@@ -1488,7 +1494,7 @@ function updateCablesAndTable() {{
   }});
 
   actualizarFrontfill(tbody);
-  updateSelectedHUD();
+  if (!skipHudRebuild) updateSelectedHUD();
 }}
 
 function selectCableEntry(entry) {{
@@ -1584,9 +1590,12 @@ window.quitarUltimoNodoRuta = () => {{
 window.cambiarPuntoBajadaCable = (valPct) => {{
   const targets = getTargetRunEntries();
   if (!targets.length) return;
-  const t = Math.max(0, Math.min(1, parseFloat(valPct) / 100));
+  const pct = Math.round(parseFloat(valPct));
+  const t = Math.max(0, Math.min(1, pct / 100));
   targets.forEach(e => {{ e.run.dropT = t; }});
-  updateCablesAndTable();
+  const lbl = document.getElementById('drop-pct-val');
+  if (lbl) lbl.textContent = `${{pct}}%`;
+  updateCablesAndTable(true);
 }};
 
 window.volverAPlomoSeleccion = () => {{
@@ -1596,7 +1605,15 @@ window.volverAPlomoSeleccion = () => {{
   updateCablesAndTable();
 }};
 
-// --- ACCIONES DE EDICIÓN DE TRUSS ---
+// --- ACCIONES DE EDICIÓN DE PICK (ALTURA Z) ---
+window.stepPickZ = (delta) => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'pick') return;
+  obj.position.y = Math.max(0.5, Math.round((obj.position.y + delta) * 2) / 2);
+  updateCablesAndTable();
+}};
+
+// --- ACCIONES DE EDICIÓN DE TRUSS (ALTURA INDEPENDIENTE POR MOTOR + SLIDER FLUIDO) ---
 window.setTrussShape = (shape) => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'truss') return;
@@ -1614,6 +1631,41 @@ window.stepTrussLen = (field, delta) => {{
   updateCablesAndTable();
 }};
 
+window.stepTrussNodeZ = (nodeIdx, delta) => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  const cfg = obj.userData.cfg;
+  if (nodeIdx === 0) {{
+    const newY = Math.max(0.5, Math.round((obj.position.y + delta) * 2) / 2);
+    const actualDelta = newY - obj.position.y;
+    obj.position.y = newY;
+    cfg.dz1 = (cfg.dz1 || 0) - actualDelta;
+    cfg.dz2 = (cfg.dz2 || 0) - actualDelta;
+    cfg.dz3 = (cfg.dz3 || 0) - actualDelta;
+  }} else if (nodeIdx === 1) {{
+    const targetZ = Math.max(0.5, Math.round((obj.position.y + (cfg.dz1 || 0) + delta) * 2) / 2);
+    cfg.dz1 = clampDz(targetZ - obj.position.y, cfg.lenA);
+  }} else if (nodeIdx === 2) {{
+    const targetZ = Math.max(0.5, Math.round((obj.position.y + (cfg.dz2 || 0) + delta) * 2) / 2);
+    cfg.dz2 = (cfg.dz1 || 0) + clampDz(targetZ - (obj.position.y + (cfg.dz1 || 0)), cfg.lenB);
+  }} else if (nodeIdx === 3) {{
+    const targetZ = Math.max(0.5, Math.round((obj.position.y + (cfg.dz3 || 0) + delta) * 2) / 2);
+    cfg.dz3 = (cfg.dz2 || 0) + clampDz(targetZ - (obj.position.y + (cfg.dz2 || 0)), cfg.lenC);
+  }}
+  rebuildTrussVisual(obj);
+  updateCablesAndTable();
+}};
+
+window.nivelarTruss = () => {{
+  const obj = transform.object;
+  if (!obj || obj.userData.type !== 'truss') return;
+  obj.userData.cfg.dz1 = 0;
+  obj.userData.cfg.dz2 = 0;
+  obj.userData.cfg.dz3 = 0;
+  rebuildTrussVisual(obj);
+  updateCablesAndTable();
+}};
+
 window.stepTrussExtraMotors = (delta) => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'truss') return;
@@ -1622,19 +1674,26 @@ window.stepTrussExtraMotors = (delta) => {{
   updateCablesAndTable();
 }};
 
-window.setTrussAngle = (deg) => {{
+window.setTrussAngle = (deg, fromSlider = false) => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'truss') return;
   const norm = ((Math.round(parseFloat(deg)) % 360) + 360) % 360;
   obj.userData.cfg.rotDeg = norm;
   obj.rotation.y = THREE.MathUtils.degToRad(norm);
-  updateCablesAndTable();
+
+  const lbl = document.getElementById('truss-angle-val');
+  if (lbl) lbl.textContent = `${{norm}}°`;
+  if (!fromSlider) {{
+    const sl = document.getElementById('truss-angle-slider');
+    if (sl) sl.value = norm;
+  }}
+  updateCablesAndTable(true);
 }};
 
 window.stepTrussAngle = (deltaDeg) => {{
   const obj = transform.object;
   if (!obj || obj.userData.type !== 'truss') return;
-  window.setTrussAngle((obj.userData.cfg.rotDeg || 0) + deltaDeg);
+  window.setTrussAngle((obj.userData.cfg.rotDeg || 0) + deltaDeg, false);
 }};
 
 window.voltearTruss = () => {{
@@ -1655,8 +1714,8 @@ window.encadenarTrussDesdeSeleccion = () => {{
   const pPrev = wPts[wPts.length - 2];
   const dir = new THREE.Vector3().subVectors(pEnd, pPrev).normalize();
 
-  // Nuevo tramo separado 1.0 m del extremo actual, de 4.0 m, heredando rotación (listo para girar 10°, 20°, 40°...)
   const posNext = pEnd.clone().addScaledVector(dir, 1.0);
+  posNext.y = Math.max(1.0, pEnd.y);
   const nextName = `Truss ${{side}}${{trussCounter++}}`;
   const newTruss = createTruss(nextName, posNext, side, 4.0, obj.userData.cfg.rotDeg || 0);
 
@@ -1727,7 +1786,16 @@ function updateSelectedHUD() {{
       box.innerHTML = `
         <b>⛓️ Motor: ${{obj.userData.name}}</b><br>
         <span style="color:#9fb3c8;">Sistemas:</span> ${{conectados}}<br>
-        <span style="color:#9fb3c8;">ArrayCalc:</span> <b>X:</b> ${{ac[0].toFixed(2)}}m | <b>Y:</b> ${{ac[1].toFixed(2)}}m | <b>Z:</b> ${{ac[2].toFixed(2)}}m
+        <div class="ctrl-row">
+          <span>Altura Z: <b>${{ac[2].toFixed(1)}} m</b></span>
+          <span>
+            <button onclick="stepPickZ(-1.0)">-1m</button>
+            <button onclick="stepPickZ(-0.5)">-0.5</button>
+            <button onclick="stepPickZ(0.5)">+0.5</button>
+            <button onclick="stepPickZ(1.0)">+1m</button>
+          </span>
+        </div>
+        <span style="color:#9fb3c8; font-size:10px;">X:${{ac[0].toFixed(2)}}m | Y:${{ac[1].toFixed(2)}}m | Z:${{ac[2].toFixed(2)}}m</span>
         <div class="btn-row">
           <button class="danger" onclick="eliminarPickSeleccionado()">🗑️ Eliminar Pick</button>
         </div>
@@ -1736,6 +1804,7 @@ function updateSelectedHUD() {{
       const cfg = obj.userData.cfg;
       const infoM = getTrussMotorInfo(cfg);
       const despiece = textoModulosTruss(cfg);
+      const wPts = getTrussWorldPoints(obj);
       const conectados = [...new Set(runEntries.filter(e => (e.run.route || []).includes(obj.userData.name)).map(e => e.run.system))].join(', ') || 'Ninguno';
 
       const lenRow = (label, field, val) => `
@@ -1749,6 +1818,24 @@ function updateSelectedHUD() {{
           </span>
         </div>
       `;
+
+      const zLabels = cfg.shape === 'I'
+        ? ['Z Motor Inicio', 'Z Motor Final']
+        : (cfg.shape === 'L'
+            ? ['Z Inicio', 'Z Esquina 90°', 'Z Final']
+            : ['Z Inicio', 'Z Esquina 1', 'Z Esquina 2', 'Z Final']);
+
+      const zRowsHtml = wPts.map((pt, idxZ) => `
+        <div class="ctrl-row" style="margin-top:4px; padding-top:4px;">
+          <span>${{zLabels[idxZ]}}: <b>${{pt.y.toFixed(1)}} m</b></span>
+          <span>
+            <button onclick="stepTrussNodeZ(${{idxZ}}, -1.0)">-1m</button>
+            <button onclick="stepTrussNodeZ(${{idxZ}}, -0.5)">-0.5</button>
+            <button onclick="stepTrussNodeZ(${{idxZ}}, 0.5)">+0.5</button>
+            <button onclick="stepTrussNodeZ(${{idxZ}}, 1.0)">+1m</button>
+          </span>
+        </div>
+      `).join('');
 
       box.style.display = 'block';
       box.innerHTML = `
@@ -1768,7 +1855,7 @@ function updateSelectedHUD() {{
 
         <div class="ctrl-row" style="flex-direction:column; align-items:stretch;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span>Ángulo: <b>${{cfg.rotDeg}}°</b></span>
+            <span>Ángulo: <b id="truss-angle-val">${{cfg.rotDeg}}°</b></span>
             <span>
               <button onclick="stepTrussAngle(-15)">-15°</button>
               <button onclick="stepTrussAngle(-5)">-5°</button>
@@ -1777,21 +1864,26 @@ function updateSelectedHUD() {{
               <button onclick="stepTrussAngle(90)">+90°</button>
             </span>
           </div>
-          <input type="range" min="0" max="359" step="1" value="${{cfg.rotDeg}}" oninput="setTrussAngle(this.value)">
+          <input id="truss-angle-slider" type="range" min="0" max="359" step="1" value="${{cfg.rotDeg}}" oninput="setTrussAngle(this.value, true)">
         </div>
 
         ${{lenRow('Tramo A', 'lenA', cfg.lenA)}}
         ${{cfg.shape !== 'I' ? lenRow('Tramo B', 'lenB', cfg.lenB) : ''}}
         ${{cfg.shape === 'U' ? lenRow('Tramo C', 'lenC', cfg.lenC) : ''}}
 
+        <div class="ctrl-row" style="border-top:1px solid rgba(167,139,250,0.35);">
+          <span style="color:#fde047;"><b>↕️ Altura Z por punto / motor</b></span>
+          <button onclick="nivelarTruss()" title="Igualar alturas">Nivelar</button>
+        </div>
+        ${{zRowsHtml}}
+
         <div class="ctrl-row">
-          <span>⛓️ Motores: <b>${{infoM.totalMotors}}</b> <span style="color:#9fb3c8;">(mín ${{infoM.minMotors}} · máx vano ${{infoM.maxSpacing.toFixed(1)}}m)</span></span>
+          <span>⛓️ Motores: <b>${{infoM.totalMotors}}</b> <span style="color:#9fb3c8;">(mín ${{infoM.minMotors}} · vano ${{infoM.maxSpacing.toFixed(1)}}m)</span></span>
           <span>
             <button onclick="stepTrussExtraMotors(-1)">- Extra</button>
             <button class="primary" onclick="stepTrussExtraMotors(1)">+ Extra</button>
           </span>
         </div>
-        <div style="font-size:10px; color:#9fb3c8; margin-top:3px;">Extremos a 50 cm + esquinas fijas · Inicio X:${{ac[0].toFixed(1)}} Y:${{ac[1].toFixed(1)}} Z:${{ac[2].toFixed(1)}}</div>
 
         <div class="btn-row">
           <button class="truss-btn" onclick="encadenarTrussDesdeSeleccion()">+ Encadenar otro Truss (salto 1m)</button>
@@ -1820,7 +1912,7 @@ function updateSelectedHUD() {{
       const pct = Math.round((r.dropT !== undefined ? r.dropT : 1.0) * 100);
       dropHtml = `
         <div style="margin-top:6px;">
-          <span style="color:#c4b5fd;">Punto de bajada en ${{lastNode}}: <b>${{pct}}%</b></span>
+          <span style="color:#c4b5fd;">Punto de bajada en ${{lastNode}}: <b id="drop-pct-val">${{pct}}%</b></span>
           <input type="range" min="0" max="100" step="5" value="${{pct}}" oninput="cambiarPuntoBajadaCable(this.value)">
         </div>
       `;
