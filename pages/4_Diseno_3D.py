@@ -469,32 +469,51 @@ def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
 
 
 # ==========================================
-# 3. BARRA LATERAL: ARCHIVOS Y ESCENARIO
+# 3. BARRA LATERAL: CARGAR PROYECTO O ARCHIVOS NUEVOS
 # ==========================================
 with st.sidebar:
-    st.header("📂 1. Archivos ArrayCalc")
+    st.header("💾 1. Cargar Proyecto Guardado")
+    archivo_proyecto = st.file_uploader("Abrir diseño (.json)", type=["json"])
+
+    proyecto_cargado = None
+    if archivo_proyecto is not None:
+        try:
+            proyecto_cargado = json.loads(archivo_proyecto.getvalue().decode("utf-8"))
+        except Exception as e:
+            st.error(f"Error leyendo el archivo JSON: {e}")
+
+    st.markdown("---")
+    st.header("📂 2. Nuevo Diseño (ArrayCalc)")
     archivo_dxf = st.file_uploader("Geometría (.dxf)", type=["dxf"])
     archivo_csv = st.file_uploader("PartsList / PartsDetailed (.csv)", type=["csv"])
     separar_suelo = st.checkbox("Separar cada sub de suelo", value=False)
 
+    # Valores por defecto del escenario y márgenes (se rellenan solos si se carga un JSON)
+    stg_def = proyecto_cargado.get("stage", {}) if proyecto_cargado else {}
+    mrg_def = proyecto_cargado.get("margins", {}) if proyecto_cargado else {}
+    proj_tag = archivo_proyecto.name if archivo_proyecto is not None else "NEW"
+
     st.markdown("---")
-    st.header("🎭 2. Escenario")
+    st.header("🎭 3. Escenario")
     c1, c2, c3 = st.columns(3)
-    esc_ancho_y = c1.number_input("Ancho Y", value=16.0, step=1.0)
-    esc_fondo_x = c2.number_input("Fondo X", value=10.0, step=1.0)
-    esc_alto_z = c3.number_input("Alto Z", value=1.2, step=0.2)
+    esc_ancho_y = c1.number_input("Ancho Y", value=float(stg_def.get("anchoY", 16.0)), step=1.0, key=f"ey_{proj_tag}")
+    esc_fondo_x = c2.number_input("Fondo X", value=float(stg_def.get("fondoX", 10.0)), step=1.0, key=f"ex_{proj_tag}")
+    esc_alto_z = c3.number_input("Alto Z", value=float(stg_def.get("altoZ", 1.2)), step=0.2, key=f"ez_{proj_tag}")
 
     st.markdown("---")
-    st.header("🔌 3. Márgenes de Cable")
-    margen_coca = st.number_input("Coca / peinado (m)", value=4.0, step=0.5)
-    seno_pick = st.number_input("Comba Pick / Salto (m)", value=1.5, step=0.5)
-    margen_motor = st.number_input("Margen en punto de motor (m)", value=1.0, step=0.5)
+    st.header("🔌 4. Márgenes de Cable")
+    margen_coca = st.number_input("Coca / peinado (m)", value=float(mrg_def.get("coca", 4.0)), step=0.5, key=f"mc_{proj_tag}")
+    seno_pick = st.number_input("Comba Pick / Salto (m)", value=float(mrg_def.get("senoPick", 1.5)), step=0.5, key=f"sp_{proj_tag}")
+    margen_motor = st.number_input("Margen en punto de motor (m)", value=float(mrg_def.get("motor", 1.0)), step=0.5, key=f"mm_{proj_tag}")
 
 # ==========================================
-# 4. ESTADO VACÍO vs PROYECTO CARGADO
+# 4. ESTADO VACÍO vs PROYECTO CARGADO (.json o .dxf+.csv)
 # ==========================================
-if archivo_dxf is None:
-    st.info("📂 Sube un archivo **.dxf** de ArrayCalc (y su **.csv** asociado) en la barra lateral para cargar el sistema en el 3D.")
+saved_state_3d = None
+nombre_proyecto = "Diseno_3D"
+
+if proyecto_cargado is None and archivo_dxf is None:
+    st.info("📂 Sube un **.dxf** (+ **.csv**) para crear un diseño nuevo, o abre un proyecto guardado (**.json**) en la barra lateral.")
     mallas_dxf = []
     sistemas_base = []
     racks_list = []
@@ -502,33 +521,93 @@ if archivo_dxf is None:
     ff_payload = None
     motor_distros = []
 else:
-    csv_name = archivo_csv.name if archivo_csv is not None else "NOCSV"
-    combo_id = f"{archivo_dxf.name}__{csv_name}__{separar_suelo}"
+    if proyecto_cargado is not None:
+        # ---- MODO RECUPERAR PROYECTO GUARDADO (.JSON) ----
+        combo_id = f"JSON__{archivo_proyecto.name}__{proyecto_cargado.get('savedAt', '')}"
+        nombre_proyecto = archivo_proyecto.name.rsplit(".", 1)[0]
+        mallas_dxf = proyecto_cargado.get("meshes", [])
+        ff_loaded = proyecto_cargado.get("frontfill")
+        ff_boxes = ff_loaded.get("boxes", []) if ff_loaded else []
+        motor_distros = proyecto_cargado.get("motorDistros", [])
+        saved_state_3d = {
+            "picks": proyecto_cargado.get("picks", []),
+            "trusses": proyecto_cargado.get("trusses", []),
+            "motorSideMode": proyecto_cargado.get("motorSideMode", {"L": "auto", "R": "auto"}),
+            "socaBreakouts": proyecto_cargado.get("socaBreakouts", {}),
+            "layers": proyecto_cargado.get("layers", None),
+            "camera": proyecto_cargado.get("camera", None),
+        }
 
-    mallas_dxf, sistemas_raw, ff_boxes = parsear_dxf_arraycalc(
-        archivo_dxf.getvalue().decode("utf-8", errors="replace"),
-        separar_suelo=separar_suelo
-    )
-    csv_info = leer_csv_arraycalc(archivo_csv) if archivo_csv is not None else None
+        if st.session_state.get("combo_id") != combo_id:
+            racks_in = proyecto_cargado.get("racks", [])
+            st.session_state.df_touring_v4 = pd.DataFrame([
+                {
+                    "Touring": r["name"], "Etapas": int(r.get("amps", 3)),
+                    "X": float(r["pos"][0]), "Y": float(r["pos"][1]), "Z": float(r["pos"][2])
+                }
+                for r in racks_in
+            ]) if racks_in else generar_touring_desde_csv(12)
 
-    if st.session_state.get("combo_id") != combo_id:
-        etapas_ini = csv_info["etapas_total"] if csv_info else 12
-        st.session_state.df_touring_v4 = generar_touring_desde_csv(etapas_ini)
-        sistemas_nombrados, df_tir_ini, ff_meta = cruzar_dxf_y_csv(sistemas_raw, csv_info, st.session_state.df_touring_v4)
-        st.session_state.sistemas_v4 = sistemas_nombrados
-        st.session_state.df_tiradas_v4 = df_tir_ini
-        st.session_state.ff_meta_v4 = ff_meta
-        st.session_state.combo_id = combo_id
+            runs_in = proyecto_cargado.get("runs", [])
+            st.session_state.df_tiradas_v4 = pd.DataFrame([
+                {
+                    "Sistema": r["system"],
+                    "Material": r.get("modelo", ""),
+                    "Cajas": int(r.get("cajas", 1)),
+                    "ch_caja": int(r.get("ch_caja", 2)),
+                    "Modo": r.get("modo", "AP (1 caja/vía)"),
+                    "Touring": r["rack"],
+                    "Cable": r["cableType"],
+                }
+                for r in runs_in
+            ]) if runs_in else pd.DataFrame(columns=["Sistema", "Material", "Cajas", "ch_caja", "Modo", "Touring", "Cable"])
+
+            st.session_state.saved_routes_v4 = {
+                idx: {"route": r.get("route", []), "dropT": float(r.get("dropT", 1.0))}
+                for idx, r in enumerate(runs_in)
+            }
+            st.session_state.sistemas_v4 = proyecto_cargado.get("systems", [])
+            st.session_state.ff_meta_v4 = {
+                "nombre": "Frontfill",
+                "modelo": ff_loaded.get("modelo", "Frontfill") if ff_loaded else "Frontfill",
+                "ch_caja": 1,
+                "saved_ff": ff_loaded
+            }
+            st.session_state.combo_id = combo_id
+
+        st.info(f"💾 **Proyecto cargado:** `{archivo_proyecto.name}` · Trusses ({len(saved_state_3d['trusses'])}), Picks ({len(saved_state_3d['picks'])}), posiciones 3D y rutas restauradas.")
+    else:
+        # ---- MODO NUEVO DISEÑO DESDE DXF + CSV ----
+        csv_name = archivo_csv.name if archivo_csv is not None else "NOCSV"
+        combo_id = f"{archivo_dxf.name}__{csv_name}__{separar_suelo}"
+        nombre_proyecto = archivo_dxf.name.rsplit(".", 1)[0]
+
+        mallas_dxf, sistemas_raw, ff_boxes = parsear_dxf_arraycalc(
+            archivo_dxf.getvalue().decode("utf-8", errors="replace"),
+            separar_suelo=separar_suelo
+        )
+        csv_info = leer_csv_arraycalc(archivo_csv) if archivo_csv is not None else None
+
+        if st.session_state.get("combo_id") != combo_id:
+            etapas_ini = csv_info["etapas_total"] if csv_info else 12
+            st.session_state.df_touring_v4 = generar_touring_desde_csv(etapas_ini)
+            sistemas_nombrados, df_tir_ini, ff_meta = cruzar_dxf_y_csv(sistemas_raw, csv_info, st.session_state.df_touring_v4)
+            st.session_state.sistemas_v4 = sistemas_nombrados
+            st.session_state.df_tiradas_v4 = df_tir_ini
+            st.session_state.saved_routes_v4 = {}
+            st.session_state.ff_meta_v4 = ff_meta
+            st.session_state.combo_id = combo_id
+
+        if csv_info is not None:
+            et_txt = " + ".join(f"{v}× {k}" for k, v in csv_info["etapas_detalle"].items())
+            ff_txt = f" · Frontfill: **{len(ff_boxes)}× {st.session_state.ff_meta_v4['modelo']}**" if ff_boxes else ""
+            st.info(f"📦 **CSV:** {et_txt} → **{csv_info['etapas_total']} etapas ({csv_info['etapas_total']*4} ch)**{ff_txt}")
 
     sistemas_base = st.session_state.sistemas_v4
     sistemas_dict = {s["name"]: s for s in sistemas_base}
     nombres_sistemas = list(sistemas_dict.keys())
     ff_meta = st.session_state.ff_meta_v4
-
-    if csv_info is not None:
-        et_txt = " + ".join(f"{v}× {k}" for k, v in csv_info["etapas_detalle"].items())
-        ff_txt = f" · Frontfill: **{len(ff_boxes)}× {ff_meta['modelo']}**" if ff_boxes else ""
-        st.info(f"📦 **CSV:** {et_txt} → **{csv_info['etapas_total']} etapas ({csv_info['etapas_total']*4} ch)**{ff_txt}")
+    saved_routes_map = st.session_state.get("saved_routes_v4", {})
 
     with st.expander("🎛️ Ajustar Touring Racks, Patch de Arrays/Subs y Gestión de Frontfill", expanded=False):
         c_rk, c_pt = st.columns([0.9, 1.8])
@@ -585,10 +664,16 @@ else:
             st.caption(f"**🔊 Gestión de Frontfill ({n_ff}× {ff_meta['modelo']} detectados de L a R):**")
             f1, f2, f3 = st.columns([1.4, 1.0, 1.2])
             modos_ff = ["Cajetines NL8 (In/Thru + 4×NLT4)", "Directo + Link NLT4 (Simétrico)"]
-            idx_modo_def = 0 if n_ff > 2 else 1
+            saved_ff = ff_meta.get("saved_ff")
+            if saved_ff:
+                idx_modo_def = 0 if saved_ff.get("mode") == "cajetines" else 1
+                rack_ff_def = saved_ff.get("rack") if saved_ff.get("rack") in nombres_racks else nombres_racks[0]
+            else:
+                idx_modo_def = 0 if n_ff > 2 else 1
+                racks_l_noms = [r["name"] for r in racks_list if r["pos"][1] < 0]
+                rack_ff_def = racks_l_noms[-1] if racks_l_noms else nombres_racks[0]
+
             ff_modo = f1.selectbox("Topología Frontfill", modos_ff, index=idx_modo_def, key=f"ff_modo_{combo_id}")
-            racks_l_noms = [r["name"] for r in racks_list if r["pos"][1] < 0]
-            rack_ff_def = racks_l_noms[-1] if racks_l_noms else nombres_racks[0]
             ff_rack = f2.selectbox("Touring origen Frontfill", nombres_racks, index=nombres_racks.index(rack_ff_def), key=f"ff_rk_{combo_id}")
             ff_pares_txt = ", ".join(
                 f"Ch{k+1}: {k+1}-{n_ff-k}" if (k + 1) != (n_ff - k) else f"Ch{k+1}: {k+1}"
@@ -624,14 +709,16 @@ else:
         num_mangueras = math.ceil(canales_req / CAPACIDAD_CABLE[cable])
         breakouts = num_mangueras if "BO" in cable else 0
         canales_por_rack[rk] += canales_req
+        sr = saved_routes_map.get(int(idx), {})
 
         tiradas_3d.append({
             "id": int(idx),
             "system": sis,
             "rack": rk,
-            "route": [],
-            "dropT": 1.0,
+            "route": sr.get("route", []),
+            "dropT": sr.get("dropT", 1.0),
             "cajas": cajas,
+            "ch_caja": ch_c,
             "modelo": str(mat),
             "modo": modo_real,
             "channels": canales_req,
@@ -646,28 +733,31 @@ else:
         ff_ch_req = math.ceil(n_ff / 2) * int(ff_meta.get("ch_caja", 1))
         canales_por_rack[ff_rack] += ff_ch_req
 
-        mitad = math.ceil(n_ff / 2)
-        cajas_l = ff_boxes[:mitad]
-        cajas_r = ff_boxes[mitad:]
-
-        def calc_pos_cajetin(grupo, fallback_y):
-            if not grupo:
-                return [-1.0, fallback_y, 0.0]
-            xs = [b["pos"][0] for b in grupo]
-            ys = [b["pos"][1] for b in grupo]
-            return [round(min(xs) - 1.2, 2), round(float(np.mean(ys)), 2), 0.0]
-
-        rk_obj = next((r for r in racks_list if r["name"] == ff_rack), racks_list[0])
-        origen_en_r = rk_obj["pos"][1] > 0
-
-        if origen_en_r and cajas_r:
-            caj1_pos = calc_pos_cajetin(cajas_r, 4.0)
-            caj2_pos = calc_pos_cajetin(cajas_l, -4.0)
-            caj1_side, caj2_side = "R", "L"
+        saved_ff = ff_meta.get("saved_ff")
+        if saved_ff and saved_ff.get("caj1") and saved_ff.get("caj2"):
+            caj1_obj = saved_ff["caj1"]
+            caj2_obj = saved_ff["caj2"]
         else:
-            caj1_pos = calc_pos_cajetin(cajas_l, -4.0)
-            caj2_pos = calc_pos_cajetin(cajas_r, 4.0)
-            caj1_side, caj2_side = "L", "R"
+            mitad = math.ceil(n_ff / 2)
+            cajas_l = ff_boxes[:mitad]
+            cajas_r = ff_boxes[mitad:]
+
+            def calc_pos_cajetin(grupo, fallback_y):
+                if not grupo:
+                    return [-1.0, fallback_y, 0.0]
+                xs = [b["pos"][0] for b in grupo]
+                ys = [b["pos"][1] for b in grupo]
+                return [round(min(xs) - 1.2, 2), round(float(np.mean(ys)), 2), 0.0]
+
+            rk_obj = next((r for r in racks_list if r["name"] == ff_rack), racks_list[0])
+            origen_en_r = rk_obj["pos"][1] > 0
+
+            if origen_en_r and cajas_r:
+                caj1_obj = {"name": "Cajetín FF1 (R)", "pos": calc_pos_cajetin(cajas_r, 4.0), "side": "R"}
+                caj2_obj = {"name": "Cajetín FF2 (L)", "pos": calc_pos_cajetin(cajas_l, -4.0), "side": "L"}
+            else:
+                caj1_obj = {"name": "Cajetín FF1 (L)", "pos": calc_pos_cajetin(cajas_l, -4.0), "side": "L"}
+                caj2_obj = {"name": "Cajetín FF2 (R)", "pos": calc_pos_cajetin(cajas_r, 4.0), "side": "R"}
 
         ff_payload = {
             "enabled": True,
@@ -676,20 +766,20 @@ else:
             "modelo": ff_meta["modelo"],
             "channels": ff_ch_req,
             "boxes": ff_boxes,
-            "caj1": {"name": f"Cajetín FF1 ({caj1_side})", "pos": caj1_pos, "side": caj1_side},
-            "caj2": {"name": f"Cajetín FF2 ({caj2_side})", "pos": caj2_pos, "side": caj2_side},
+            "caj1": caj1_obj,
+            "caj2": caj2_obj,
             "trunksCount": math.ceil(ff_ch_req / 4),
         }
 
-    # Colocar 1 Control de Motores (Distro) a cada lado junto a los Touring Racks
-    racks_l_pos = [r["pos"] for r in racks_list if r["pos"][1] < 0]
-    racks_r_pos = [r["pos"] for r in racks_list if r["pos"][1] >= 0]
-    pos_ml = [racks_l_pos[0][0] - 1.1, racks_l_pos[0][1], 0.0] if racks_l_pos else [-5.2, -9.5, 0.0]
-    pos_mr = [racks_r_pos[0][0] - 1.1, racks_r_pos[0][1], 0.0] if racks_r_pos else [-5.2, 9.5, 0.0]
-    motor_distros = [
-        {"name": "Control Motores L", "side": "L", "pos": [round(v, 2) for v in pos_ml]},
-        {"name": "Control Motores R", "side": "R", "pos": [round(v, 2) for v in pos_mr]},
-    ]
+    if proyecto_cargado is None or not motor_distros:
+        racks_l_pos = [r["pos"] for r in racks_list if r["pos"][1] < 0]
+        racks_r_pos = [r["pos"] for r in racks_list if r["pos"][1] >= 0]
+        pos_ml = [racks_l_pos[0][0] - 1.1, racks_l_pos[0][1], 0.0] if racks_l_pos else [-5.2, -9.5, 0.0]
+        pos_mr = [racks_r_pos[0][0] - 1.1, racks_r_pos[0][1], 0.0] if racks_r_pos else [-5.2, 9.5, 0.0]
+        motor_distros = [
+            {"name": "Control Motores L", "side": "L", "pos": [round(v, 2) for v in pos_ml]},
+            {"name": "Control Motores R", "side": "R", "pos": [round(v, 2) for v in pos_mr]},
+        ]
 
     sobrecargas = []
     total_usados, total_cap = 0, 0
@@ -707,9 +797,10 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (CON GESTOR DE CAPAS + PRESETS)
+# 5. VISOR 3D CENTRALIZADO (GUARDAR JSON + EXPORTAR PNG + CAPAS)
 # ==========================================
 payload = {
+    "projectName": nombre_proyecto,
     "stage": {"anchoY": esc_ancho_y, "fondoX": esc_fondo_x, "altoZ": esc_alto_z},
     "margenCoca": margen_coca,
     "senoPick": seno_pick,
@@ -721,7 +812,8 @@ payload = {
     "picks": [],
     "systems": sistemas_base,
     "runs": tiradas_3d,
-    "frontfill": ff_payload
+    "frontfill": ff_payload,
+    "savedState": saved_state_3d
 }
 payload_json = json.dumps(payload)
 hay_datos_js = "true" if (len(tiradas_3d) > 0 or ff_payload is not None) else "false"
@@ -741,8 +833,8 @@ html_threejs = f"""
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 490px; line-height: 1.45; }}
-  #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: 560px; justify-content: flex-end; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 470px; line-height: 1.45; }}
+  #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: 660px; justify-content: flex-end; }}
   #hud-layers {{ top: 58px; right: 12px; width: 255px; display: none; z-index: 20; line-height: 1.5; }}
   #hud-selected {{ bottom: 12px; left: 12px; width: 395px; max-height: 520px; overflow-y: auto; display: none; line-height: 1.45; }}
   #hud-table {{ bottom: 12px; right: 12px; max-width: 660px; }}
@@ -757,6 +849,10 @@ html_threejs = f"""
   button.truss-btn:hover {{ background: #5b21b6; }}
   button.layer-btn {{ background: #0f766e; border-color: #2dd4bf; }}
   button.layer-btn:hover {{ background: #115e59; }}
+  button.save-btn {{ background: #1d4ed8; border-color: #60a5fa; }}
+  button.save-btn:hover {{ background: #1e40af; }}
+  button.png-btn {{ background: #7e22ce; border-color: #c084fc; }}
+  button.png-btn:hover {{ background: #6b21a8; }}
   button.active {{ background: #0ea5e9; border-color: #7dd3fc; }}
   button.success {{ background: #15803d; border-color: #4ade80; }}
   button.success:hover {{ background: #166534; }}
@@ -810,7 +906,9 @@ html_threejs = f"""
     <button onclick="setView('side')">Lateral</button>
     <button onclick="toggleWireframe()">Cajas: Sólido/CAD</button>
     <button class="layer-btn" id="btn-capas" onclick="toggleLayersMenu()">👁️ Capas</button>
-    <button class="success" id="btn-export" onclick="exportReportCSV()">📥 Descargar Report (CSV)</button>
+    <button class="save-btn" id="btn-save" onclick="saveProjectJSON()">💾 Guardar (.json)</button>
+    <button class="png-btn" id="btn-png" onclick="exportPNG()">📷 Captura PNG</button>
+    <button class="success" id="btn-export" onclick="exportReportCSV()">📥 Report (CSV)</button>
   </div>
 
   <div id="hud-layers" class="hud">
@@ -864,15 +962,17 @@ const DATA = {payload_json};
 const HAY_DATOS = {hay_datos_js};
 
 if (!HAY_DATOS) {{
-  document.getElementById('hud-help').innerHTML = '<b>Escenario vacío</b><br>Sube un archivo <b>.dxf</b> (y su <b>.csv</b>) en la barra lateral izquierda para cargar el diseño.';
+  document.getElementById('hud-help').innerHTML = '<b>Escenario vacío</b><br>Sube un archivo <b>.dxf</b> (+ <b>.csv</b>) o abre un proyecto guardado (<b>.json</b>) en la barra lateral.';
   document.getElementById('btn-export').style.display = 'none';
   document.getElementById('btn-capas').style.display = 'none';
+  document.getElementById('btn-save').style.display = 'none';
+  document.getElementById('btn-png').style.display = 'none';
 }} else {{
   document.getElementById('hud-table').style.display = 'block';
 }}
 
 const acToThree = (p) => new THREE.Vector3(p[1], p[2], p[0]);
-const threeToAc = (v) => [v.z, v.x, v.y];
+const threeToAc = (v) => [Number(v.z.toFixed(3)), Number(v.x.toFixed(3)), Number(v.y.toFixed(3))];
 
 const container = document.getElementById('container');
 const scene = new THREE.Scene();
@@ -881,7 +981,8 @@ scene.background = new THREE.Color(0x141820);
 const camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.1, 300);
 camera.position.set(16, 14, 22);
 
-const renderer = new THREE.WebGLRenderer({{ antialias: true }});
+// preserveDrawingBuffer: true permite exportar capturas PNG limpias del WebGL
+const renderer = new THREE.WebGLRenderer({{ antialias: true, preserveDrawingBuffer: true }});
 renderer.setSize(container.clientWidth, container.clientHeight);
 renderer.setPixelRatio(window.devicePixelRatio);
 container.appendChild(renderer.domElement);
@@ -1233,28 +1334,26 @@ function rebuildTrussVisual(trussGroup) {{
   trussGroup.userData.hitMeshes = hitMeshes;
 }}
 
-function createTruss(name, posThree, side, lenA = 6.0, rotDeg = 0) {{
+function createTruss(name, posThree, side, lenA = 6.0, rotDeg = 0, customCfg = null) {{
   const grp = new THREE.Group();
   grp.position.copy(posThree);
-  grp.rotation.y = THREE.MathUtils.degToRad(rotDeg);
+  const cfg = customCfg ? Object.assign({{
+    shape: 'I', lenA: 6.0, lenB: 4.0, lenC: 4.0,
+    dz1: 0.0, dz2: 0.0, dz3: 0.0,
+    turnDir: side === 'L' ? -1 : 1, extraMotors: 0, rotDeg: 0
+  }}, customCfg) : {{
+    shape: 'I', lenA: lenA, lenB: 4.0, lenC: 4.0,
+    dz1: 0.0, dz2: 0.0, dz3: 0.0,
+    turnDir: side === 'L' ? -1 : 1, extraMotors: 0, rotDeg: rotDeg
+  }};
+  grp.rotation.y = THREE.MathUtils.degToRad(cfg.rotDeg || 0);
   grp.visible = LAYERS.trusses;
   grp.userData = {{
     type: 'truss',
     name: name,
     side: side,
     hitMeshes: [],
-    cfg: {{
-      shape: 'I',
-      lenA: lenA,
-      lenB: 4.0,
-      lenC: 4.0,
-      dz1: 0.0,
-      dz2: 0.0,
-      dz3: 0.0,
-      turnDir: side === 'L' ? -1 : 1,
-      extraMotors: 0,
-      rotDeg: rotDeg
-    }}
+    cfg: cfg
   }};
   rebuildTrussVisual(grp);
   scene.add(grp);
@@ -1324,6 +1423,42 @@ DATA.runs.forEach((run, i) => {{
   cableLines.push(line);
 }});
 
+// --- 8B. RESTAURAR ESTADO 3D GUARDADO (.JSON) SI EXISTE ---
+if (DATA.savedState) {{
+  const st = DATA.savedState;
+  if (st.layers) Object.assign(LAYERS, st.layers);
+  if (st.motorSideMode) Object.assign(motorSideMode, st.motorSideMode);
+
+  (st.picks || []).forEach(pk => {{
+    createPickMesh(pk.name, acToThree(pk.pos));
+    const m = pk.name.match(/(\d+)$/);
+    if (m) pickCounter = Math.max(pickCounter, parseInt(m[1]) + 1);
+  }});
+
+  (st.trusses || []).forEach(tr => {{
+    createTruss(tr.name, acToThree(tr.pos), tr.side || 'L', tr.cfg?.lenA || 6.0, tr.cfg?.rotDeg || 0, tr.cfg);
+    const m = tr.name.match(/(\d+)$/);
+    if (m) trussCounter = Math.max(trussCounter, parseInt(m[1]) + 1);
+  }});
+
+  if (st.socaBreakouts) {{
+    ['L', 'R'].forEach(sd => {{
+      const sbo = st.socaBreakouts[sd];
+      const boGrp = socaBreakoutObjects[sd];
+      if (sbo && boGrp && sbo.pos) {{
+        boGrp.position.copy(acToThree(sbo.pos));
+        boGrp.userData.manualMoved = !!sbo.manualMoved;
+      }}
+    }});
+  }}
+
+  if (st.camera && st.camera.pos && st.camera.target) {{
+    camera.position.set(st.camera.pos[0], st.camera.pos[1], st.camera.pos[2]);
+    orbit.target.set(st.camera.target[0], st.camera.target[1], st.camera.target[2]);
+    orbit.update();
+  }}
+}}
+
 // --- GESTOR DE VISIBILIDAD DE CAPAS ---
 function applyLayerVisibility() {{
   stageMesh.visible = LAYERS.escenario;
@@ -1383,6 +1518,103 @@ window.applyLayerPreset = (preset) => {{
     Object.assign(LAYERS, {{ sistema: false, audio: true, racks: true, trusses: false, motores: true, escenario: true }});
   }}
   updateCablesAndTable();
+}};
+
+// --- EXPORTAR CAPTURA PNG LIMPIA ---
+window.exportPNG = () => {{
+  const prevTransformVis = transform.visible;
+  transform.visible = false;
+  renderer.render(scene, camera);
+  const dataUrl = renderer.domElement.toDataURL('image/png');
+  transform.visible = prevTransformVis;
+  renderer.render(scene, camera);
+
+  const a = document.createElement('a');
+  a.href = dataUrl;
+  a.download = `${{DATA.projectName || 'Diseno_3D'}}_3D.png`;
+  a.click();
+}};
+
+// --- GUARDAR PROYECTO COMPLETO EN JSON ---
+window.saveProjectJSON = () => {{
+  const racksSaved = DATA.racks.map(rk => {{
+    const grp = rackObjects[rk.name];
+    return Object.assign({{}}, rk, {{ pos: grp ? threeToAc(grp.position) : rk.pos }});
+  }});
+
+  const distrosSaved = (DATA.motorDistros || []).map(md => {{
+    const grp = motorDistroObjects[md.side];
+    return Object.assign({{}}, md, {{ pos: grp ? threeToAc(grp.position) : md.pos }});
+  }});
+
+  const socaBoSaved = {{}};
+  ['L', 'R'].forEach(sd => {{
+    const bo = socaBreakoutObjects[sd];
+    if (bo) {{
+      socaBoSaved[sd] = {{
+        pos: threeToAc(bo.position),
+        manualMoved: !!bo.userData.manualMoved
+      }};
+    }}
+  }});
+
+  const picksSaved = Object.entries(pickObjects).map(([name, grp]) => ({{
+    name,
+    pos: threeToAc(grp.position)
+  }}));
+
+  const trussesSaved = Object.entries(trussObjects).map(([name, grp]) => ({{
+    name,
+    side: grp.userData.side || 'L',
+    pos: threeToAc(grp.position),
+    cfg: grp.userData.cfg
+  }}));
+
+  let ffSaved = null;
+  if (DATA.frontfill && DATA.frontfill.enabled) {{
+    ffSaved = JSON.parse(JSON.stringify(DATA.frontfill));
+    if (ffSaved.caj1 && cajetinObjects[ffSaved.caj1.name]) {{
+      ffSaved.caj1.pos = threeToAc(cajetinObjects[ffSaved.caj1.name].position);
+    }}
+    if (ffSaved.caj2 && cajetinObjects[ffSaved.caj2.name]) {{
+      ffSaved.caj2.pos = threeToAc(cajetinObjects[ffSaved.caj2.name].position);
+    }}
+  }}
+
+  const projectObj = {{
+    version: 1,
+    savedAt: new Date().toISOString(),
+    projectName: DATA.projectName || 'Diseno_3D',
+    stage: DATA.stage,
+    margins: {{
+      coca: DATA.margenCoca,
+      senoPick: DATA.senoPick,
+      motor: DATA.margenMotor
+    }},
+    meshes: DATA.meshes,
+    systems: DATA.systems,
+    racks: racksSaved,
+    motorDistros: distrosSaved,
+    motorSideMode: motorSideMode,
+    socaBreakouts: socaBoSaved,
+    picks: picksSaved,
+    trusses: trussesSaved,
+    runs: runEntries.map(e => e.run),
+    frontfill: ffSaved,
+    layers: LAYERS,
+    camera: {{
+      pos: [Number(camera.position.x.toFixed(2)), Number(camera.position.y.toFixed(2)), Number(camera.position.z.toFixed(2))],
+      target: [Number(orbit.target.x.toFixed(2)), Number(orbit.target.y.toFixed(2)), Number(orbit.target.z.toFixed(2))]
+    }}
+  }};
+
+  const blob = new Blob([JSON.stringify(projectObj)], {{ type: 'application/json;charset=utf-8;' }});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${{DATA.projectName || 'Diseno_3D'}}_Proyecto.json`;
+  a.click();
+  URL.revokeObjectURL(url);
 }};
 
 function redondearManguera(m) {{
@@ -2639,7 +2871,7 @@ window.exportReportCSV = () => {{
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'Report_Cableado_3D.csv';
+  a.download = `${{DATA.projectName || 'Diseno_3D'}}_Report.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }};
