@@ -488,7 +488,6 @@ with st.sidebar:
     archivo_csv = st.file_uploader("PartsList / PartsDetailed (.csv)", type=["csv"])
     separar_suelo = st.checkbox("Separar cada sub de suelo", value=False)
 
-    # Valores por defecto del escenario y márgenes (se rellenan solos si se carga un JSON)
     stg_def = proyecto_cargado.get("stage", {}) if proyecto_cargado else {}
     mrg_def = proyecto_cargado.get("margins", {}) if proyecto_cargado else {}
     proj_tag = archivo_proyecto.name if archivo_proyecto is not None else "NEW"
@@ -522,7 +521,6 @@ if proyecto_cargado is None and archivo_dxf is None:
     motor_distros = []
 else:
     if proyecto_cargado is not None:
-        # ---- MODO RECUPERAR PROYECTO GUARDADO (.JSON) ----
         combo_id = f"JSON__{archivo_proyecto.name}__{proyecto_cargado.get('savedAt', '')}"
         nombre_proyecto = archivo_proyecto.name.rsplit(".", 1)[0]
         mallas_dxf = proyecto_cargado.get("meshes", [])
@@ -533,6 +531,7 @@ else:
             "picks": proyecto_cargado.get("picks", []),
             "trusses": proyecto_cargado.get("trusses", []),
             "motorSideMode": proyecto_cargado.get("motorSideMode", {"L": "auto", "R": "auto"}),
+            "socaRouteCfg": proyecto_cargado.get("socaRouteCfg", None),
             "socaBreakouts": proyecto_cargado.get("socaBreakouts", {}),
             "layers": proyecto_cargado.get("layers", None),
             "camera": proyecto_cargado.get("camera", None),
@@ -577,7 +576,6 @@ else:
 
         st.info(f"💾 **Proyecto cargado:** `{archivo_proyecto.name}` · Trusses ({len(saved_state_3d['trusses'])}), Picks ({len(saved_state_3d['picks'])}), posiciones 3D y rutas restauradas.")
     else:
-        # ---- MODO NUEVO DISEÑO DESDE DXF + CSV ----
         csv_name = archivo_csv.name if archivo_csv is not None else "NOCSV"
         combo_id = f"{archivo_dxf.name}__{csv_name}__{separar_suelo}"
         nombre_proyecto = archivo_dxf.name.rsplit(".", 1)[0]
@@ -797,7 +795,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (GUARDAR JSON + EXPORTAR PNG + CAPAS)
+# 5. VISOR 3D CENTRALIZADO (SIN SOLAPES + SOCAPEX CLICABLE Y POR TRUSS)
 # ==========================================
 payload = {
     "projectName": nombre_proyecto,
@@ -831,13 +829,13 @@ html_threejs = f"""
   .hud {{
     position: absolute; background: rgba(20, 24, 32, 0.92);
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
-    padding: 10px 12px; backdrop-filter: blur(6px); font-size: 12px;
+    padding: 8px 10px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 470px; line-height: 1.45; }}
-  #hud-views {{ top: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: 660px; justify-content: flex-end; }}
-  #hud-layers {{ top: 58px; right: 12px; width: 255px; display: none; z-index: 20; line-height: 1.5; }}
-  #hud-selected {{ bottom: 12px; left: 12px; width: 395px; max-height: 520px; overflow-y: auto; display: none; line-height: 1.45; }}
-  #hud-table {{ bottom: 12px; right: 12px; max-width: 660px; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 390px; z-index: 25; line-height: 1.45; }}
+  #hud-views {{ top: 12px; right: 12px; display: flex; gap: 5px; flex-wrap: wrap; max-width: calc(100vw - 210px); justify-content: flex-end; z-index: 15; }}
+  #hud-layers {{ top: 58px; right: 12px; width: 255px; display: none; z-index: 30; line-height: 1.5; }}
+  #hud-selected {{ bottom: 12px; left: 12px; width: 395px; max-height: 520px; overflow-y: auto; display: none; z-index: 20; line-height: 1.45; }}
+  #hud-table {{ bottom: 12px; right: 12px; max-width: 660px; z-index: 15; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
     border-radius: 5px; padding: 4px 8px; cursor: pointer; font-size: 11px; font-weight: 600;
@@ -886,29 +884,35 @@ html_threejs = f"""
 <body>
 <div id="container">
   <div id="hud-help" class="hud">
-    <b>Trabajo en 3D:</b><br>
-    • <b>Clic en un cable</b> → crear/encadenar <span style="color:#c4b5fd;">Trusses</span>, <span style="color:#f1c40f;">Pick</span> o cambiar 1/2 motores.<br>
-    • <b>Clic en <span style="color:#eab308;">Control Motores</span> o <span style="color:#f97316;">Breakout Soca</span></b> → modo Socapex / Directo CEE16A.<br>
-    • <b>Audio:</b>
-      <span style="color:#38bdf8;">■ LK25</span> &nbsp;
-      <span style="color:#fb923c;">■ NLT8</span> &nbsp;
-      <span style="color:#2dd4bf;">■ NL8</span> &nbsp;
-      <span style="color:#4ade80;">■ NLT8+BO</span> &nbsp;
-      <span style="color:#e879f9;">■ NLT4</span><br>
-    • <b>Motores:</b>
-      <span style="color:#eab308;">■ Socapex (4 mot)</span> &nbsp;
-      <span style="color:#ef4444;">■ CEE16A 4p Rojo (5–25m)</span>
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; cursor:pointer;" onclick="toggleHelp()">
+      <b>❓ Ayuda y Leyenda</b>
+      <button id="btn-toggle-help" type="button" style="padding:2px 6px;">➕</button>
+    </div>
+    <div id="hud-help-body" style="display:none; margin-top:6px; border-top:1px solid rgba(255,255,255,0.1); padding-top:6px;">
+      • <b>Clic en cable audio</b> → crear/encadenar <span style="color:#c4b5fd;">Trusses</span>, <span style="color:#f1c40f;">Pick</span> o cambiar 1/2 motores.<br>
+      • <b>Clic en cable <span style="color:#eab308;">Socapex</span></b> → subirlo al Truss, elegir punto de bajada o pasar a plomo.<br>
+      • <b>Clic en <span style="color:#eab308;">Control Motores</span> / <span style="color:#f97316;">Breakout Soca</span></b> → modo Socapex / Directo CEE16A.<br>
+      • <b>Audio:</b>
+        <span style="color:#38bdf8;">■ LK25</span> &nbsp;
+        <span style="color:#fb923c;">■ NLT8</span> &nbsp;
+        <span style="color:#2dd4bf;">■ NL8</span> &nbsp;
+        <span style="color:#4ade80;">■ NLT8+BO</span> &nbsp;
+        <span style="color:#e879f9;">■ NLT4</span><br>
+      • <b>Motores:</b>
+        <span style="color:#eab308;">■ Socapex (4 mot)</span> &nbsp;
+        <span style="color:#ef4444;">■ CEE16A 4p Rojo (5–25m)</span>
+    </div>
   </div>
 
   <div id="hud-views" class="hud">
     <button onclick="setView('foh')">Vista FOH</button>
     <button onclick="setView('top')">Planta</button>
     <button onclick="setView('side')">Lateral</button>
-    <button onclick="toggleWireframe()">Cajas: Sólido/CAD</button>
+    <button onclick="toggleWireframe()">Sólido/CAD</button>
     <button class="layer-btn" id="btn-capas" onclick="toggleLayersMenu()">👁️ Capas</button>
-    <button class="save-btn" id="btn-save" onclick="saveProjectJSON()">💾 Guardar (.json)</button>
-    <button class="png-btn" id="btn-png" onclick="exportPNG()">📷 Captura PNG</button>
-    <button class="success" id="btn-export" onclick="exportReportCSV()">📥 Report (CSV)</button>
+    <button class="save-btn" id="btn-save" onclick="saveProjectJSON()">💾 Guardar</button>
+    <button class="png-btn" id="btn-png" onclick="exportPNG()">📷 PNG</button>
+    <button class="success" id="btn-export" onclick="exportReportCSV()">📥 CSV</button>
   </div>
 
   <div id="hud-layers" class="hud">
@@ -981,7 +985,6 @@ scene.background = new THREE.Color(0x141820);
 const camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.1, 300);
 camera.position.set(16, 14, 22);
 
-// preserveDrawingBuffer: true permite exportar capturas PNG limpias del WebGL
 const renderer = new THREE.WebGLRenderer({{ antialias: true, preserveDrawingBuffer: true }});
 renderer.setSize(container.clientWidth, container.clientHeight);
 renderer.setPixelRatio(window.devicePixelRatio);
@@ -1058,6 +1061,7 @@ const ffBoxDots = [];
 let pickCounter = 1;
 let trussCounter = 1;
 let selectedRunEntry = null;
+let selectedSocaSide = null;
 
 // --- 3. TOURING RACKS ---
 DATA.racks.forEach((rk) => {{
@@ -1085,9 +1089,14 @@ DATA.racks.forEach((rk) => {{
 
 // --- 3B. CONTROL DE MOTORES (DISTRO L Y R) + BREAKOUTS SOCAPEX->4xCEE16A ---
 const motorCableLines = [];
+const socaClickableLines = [];
 const arrayMotorDots = [];
 let motorReportRows = [];
 const motorSideMode = {{ L: 'auto', R: 'auto' }};
+const socaRouteCfg = {{
+  L: {{ target: 'auto', climbT: 1.0 }},
+  R: {{ target: 'auto', climbT: 1.0 }}
+}};
 
 (DATA.motorDistros || []).forEach((md) => {{
   const grp = new THREE.Group();
@@ -1428,6 +1437,10 @@ if (DATA.savedState) {{
   const st = DATA.savedState;
   if (st.layers) Object.assign(LAYERS, st.layers);
   if (st.motorSideMode) Object.assign(motorSideMode, st.motorSideMode);
+  if (st.socaRouteCfg) {{
+    if (st.socaRouteCfg.L) Object.assign(socaRouteCfg.L, st.socaRouteCfg.L);
+    if (st.socaRouteCfg.R) Object.assign(socaRouteCfg.R, st.socaRouteCfg.R);
+  }}
 
   (st.picks || []).forEach(pk => {{
     createPickMesh(pk.name, acToThree(pk.pos));
@@ -1485,9 +1498,8 @@ function applyLayerVisibility() {{
   if (transform.object && !transform.object.visible) {{
     transform.detach();
   }}
-  if (!LAYERS.audio && selectedRunEntry) {{
-    selectedRunEntry = null;
-  }}
+  if (!LAYERS.audio && selectedRunEntry) selectedRunEntry = null;
+  if (!LAYERS.motores && selectedSocaSide) selectedSocaSide = null;
 
   Object.keys(LAYERS).forEach(k => {{
     const chk = document.getElementById(`lyr-${{k}}`);
@@ -1596,6 +1608,7 @@ window.saveProjectJSON = () => {{
     racks: racksSaved,
     motorDistros: distrosSaved,
     motorSideMode: motorSideMode,
+    socaRouteCfg: socaRouteCfg,
     socaBreakouts: socaBoSaved,
     picks: picksSaved,
     trusses: trussesSaved,
@@ -1705,7 +1718,7 @@ function dibujarLineaFF(pts, colorHex) {{
   ffLines.push(line);
 }}
 
-function dibujarLineaMotor(pts, colorHex) {{
+function dibujarLineaMotor(pts, colorHex, socaSide = null) {{
   const line = new THREE.Line(
     new THREE.BufferGeometry().setFromPoints(pts),
     new THREE.LineBasicMaterial({{ color: colorHex }})
@@ -1713,12 +1726,18 @@ function dibujarLineaMotor(pts, colorHex) {{
   line.visible = LAYERS.motores;
   scene.add(line);
   motorCableLines.push(line);
+  if (socaSide) {{
+    line.userData = {{ socaSide: socaSide }};
+    socaClickableLines.push(line);
+  }}
+  return line;
 }}
 
-// --- 9. CABLEADO DE MOTORES (SOCAPEX 4-MOT + CEE16A 4-PIN ROJO) ---
+// --- 9. CABLEADO DE MOTORES (SOCAPEX CLICABLE QUE SIGUE EL TRUSS DE DESEMBARCO) ---
 function actualizarCableadoMotores(tbody) {{
   motorCableLines.forEach(l => {{ scene.remove(l); l.geometry.dispose(); }});
   motorCableLines.length = 0;
+  socaClickableLines.length = 0;
   arrayMotorDots.forEach(d => {{ scene.remove(d); d.geometry.dispose(); }});
   arrayMotorDots.length = 0;
   motorReportRows = [];
@@ -1811,14 +1830,42 @@ function actualizarCableadoMotores(tbody) {{
     const dPos = distroGrp.position.clone();
     dPos.y = Math.max(0.5, dPos.y + 0.5);
 
-    const mainTruss = trussesLado.length > 0 ? trussesLado[0] : null;
-    const mainPick = picksLado.length > 0 ? picksLado[0] : null;
+    const audioRunConRuta = runEntries.find(e => sysMeta[e.run.system]?.side === side && (e.run.route || []).length > 0);
+    const sCfg = socaRouteCfg[side] || {{ target: 'auto', climbT: 1.0 }};
+
+    let activeTruss = null;
+    let activePick = null;
+    let climbT = sCfg.climbT !== undefined ? sCfg.climbT : 1.0;
+
+    if (sCfg.target === 'plomo') {{
+      activeTruss = null;
+      activePick = null;
+    }} else if (sCfg.target && sCfg.target !== 'auto') {{
+      if (trussObjects[sCfg.target]) activeTruss = trussObjects[sCfg.target];
+      else if (pickObjects[sCfg.target]) activePick = pickObjects[sCfg.target];
+    }} else {{
+      if (audioRunConRuta) {{
+        const rArr = audioRunConRuta.run.route;
+        const lastNode = rArr[rArr.length - 1];
+        if (trussObjects[lastNode]) {{
+          activeTruss = trussObjects[lastNode];
+          climbT = audioRunConRuta.run.dropT !== undefined ? audioRunConRuta.run.dropT : 1.0;
+        }} else if (pickObjects[lastNode]) {{
+          activePick = pickObjects[lastNode];
+        }}
+      }}
+      if (!activeTruss && !activePick) {{
+        activeTruss = trussesLado.length > 0 ? trussesLado[0] : null;
+        activePick = picksLado.length > 0 ? picksLado[0] : null;
+        climbT = 1.0;
+      }}
+    }}
 
     if (useSoca) {{
       if (!boGrp.userData.manualMoved) {{
         let optPos;
-        if (mainTruss) {{
-          const wPts = getTrussWorldPoints(mainTruss);
+        if (activeTruss) {{
+          const wPts = getTrussWorldPoints(activeTruss);
           let refArr = wPts[0];
           if (arraysLado.length > 0) {{
             refArr = new THREE.Vector3();
@@ -1828,8 +1875,8 @@ function actualizarCableadoMotores(tbody) {{
           const p0 = wPts[0], pEnd = wPts[wPts.length - 1];
           optPos = (p0.distanceTo(refArr) <= pEnd.distanceTo(refArr) ? p0 : pEnd).clone();
           optPos.y = Math.max(1.0, optPos.y - 0.30);
-        }} else if (mainPick) {{
-          optPos = mainPick.position.clone();
+        }} else if (activePick) {{
+          optPos = activePick.position.clone();
           optPos.y = Math.max(1.0, optPos.y - 0.35);
         }} else {{
           optPos = new THREE.Vector3();
@@ -1845,33 +1892,33 @@ function actualizarCableadoMotores(tbody) {{
       const ptsSoca = [dPos.clone(), new THREE.Vector3(dPos.x, 0.08, dPos.z)];
       let sDes = 'A plomo';
 
-      if (mainTruss) {{
-        const wPts = getTrussWorldPoints(mainTruss);
+      if (activeTruss) {{
+        const wPts = getTrussWorldPoints(activeTruss);
         const closestBo = closestDistAlongPolyline(wPts, boPos);
-        const p0 = wPts[0], pEnd = wPts[wPts.length - 1];
-        const climbAlong = (p0.distanceTo(dPos) <= pEnd.distanceTo(dPos)) ? 0.0 : closestBo.totalLen;
+        const climbAlong = closestBo.totalLen * climbT;
         const tPath = slicePolyline(wPts, climbAlong, closestBo.along);
         const climbPt = tPath[0];
 
         ptsSoca.push(new THREE.Vector3(climbPt.x, 0.08, dPos.z));
         ptsSoca.push(new THREE.Vector3(climbPt.x, 0.08, climbPt.z));
-        tPath.forEach(tp => ptsSoca.push(new THREE.Vector3(tp.x, tp.y - 0.15, tp.z)));
+        tPath.forEach(tp => ptsSoca.push(new THREE.Vector3(tp.x, tp.y - 0.14, tp.z)));
         ptsSoca.push(boPos.clone());
-        sDes = mainTruss.userData.name;
-      }} else if (mainPick) {{
-        const pP = mainPick.position;
+        sDes = activeTruss.userData.name;
+      }} else if (activePick) {{
+        const pP = activePick.position;
         ptsSoca.push(new THREE.Vector3(pP.x, 0.08, dPos.z));
         ptsSoca.push(new THREE.Vector3(pP.x, 0.08, pP.z));
         ptsSoca.push(new THREE.Vector3(pP.x, pP.y, pP.z));
         ptsSoca.push(boPos.clone());
-        sDes = mainPick.userData.name;
+        sDes = activePick.userData.name;
       }} else {{
         ptsSoca.push(new THREE.Vector3(boPos.x, 0.08, dPos.z));
         ptsSoca.push(new THREE.Vector3(boPos.x, 0.08, boPos.z));
         ptsSoca.push(boPos.clone());
       }}
 
-      dibujarLineaMotor(ptsSoca, '#eab308');
+      const socaColor = (selectedSocaSide === side) ? '#ffffff' : '#eab308';
+      dibujarLineaMotor(ptsSoca, socaColor, side);
       const dSoca = medirPuntos(ptsSoca);
       const totSoca = dSoca + DATA.margenCoca;
       const tiroSoca = redondearSocapex(totSoca);
@@ -1888,7 +1935,8 @@ function actualizarCableadoMotores(tbody) {{
         piezas: [parseInt(tiroSoca)],
         tiroTxt: `${{nSoca}}× Soca ${{tiroSoca}}`,
         color: '#eab308',
-        isSoca: true
+        isSoca: true,
+        side: side
       }});
 
       motoresLado.forEach((m) => {{
@@ -1936,14 +1984,13 @@ function actualizarCableadoMotores(tbody) {{
         const ptsDir = [dPos.clone(), new THREE.Vector3(dPos.x, 0.08, dPos.z)];
         let desTxt = 'A plomo';
 
-        const tRef = (m.trussGrp) || (m.route && m.route.length > 0 && trussObjects[m.route[0]] ? trussObjects[m.route[0]] : mainTruss);
-        const pRef = (m.route && m.route.length > 0 && pickObjects[m.route[0]] ? pickObjects[m.route[0]] : mainPick);
+        const tRef = (m.trussGrp) || activeTruss;
+        const pRef = activePick;
 
         if (tRef) {{
           const wPts = getTrussWorldPoints(tRef);
           const closestM = closestDistAlongPolyline(wPts, m.pos);
-          const p0 = wPts[0], pEnd = wPts[wPts.length - 1];
-          const climbAlong = (p0.distanceTo(dPos) <= pEnd.distanceTo(dPos)) ? 0.0 : closestM.totalLen;
+          const climbAlong = closestM.totalLen * climbT;
           const tPath = slicePolyline(wPts, climbAlong, closestM.along);
           const climbPt = tPath[0];
           ptsDir.push(new THREE.Vector3(climbPt.x, 0.08, dPos.z));
@@ -1990,6 +2037,10 @@ function actualizarCableadoMotores(tbody) {{
   if (LAYERS.motores) {{
     motorReportRows.forEach(r => {{
       const tr = document.createElement('tr');
+      if (r.isSoca) {{
+        tr.style.cursor = 'pointer';
+        tr.onclick = () => {{ selectSocaCable(r.side); }};
+      }}
       tr.innerHTML = `
         <td><span style="color:${{r.color}}">●</span> ${{r.sys}}</td>
         <td>${{r.mat}}</td>
@@ -2225,9 +2276,36 @@ function updateCablesAndTable(skipHudRebuild = false) {{
 
 function selectCableEntry(entry) {{
   transform.detach();
+  selectedSocaSide = null;
   selectedRunEntry = entry;
   updateCablesAndTable();
 }}
+
+function selectSocaCable(side) {{
+  transform.detach();
+  selectedRunEntry = null;
+  selectedSocaSide = side;
+  updateCablesAndTable();
+}}
+
+window.setSocaRouteTarget = (side, target) => {{
+  if (!socaRouteCfg[side]) socaRouteCfg[side] = {{ target: 'auto', climbT: 1.0 }};
+  socaRouteCfg[side].target = target;
+  updateCablesAndTable();
+}};
+
+window.setSocaClimbT = (side, valPct) => {{
+  if (!socaRouteCfg[side]) socaRouteCfg[side] = {{ target: 'auto', climbT: 1.0 }};
+  const pct = Math.round(parseFloat(valPct));
+  socaRouteCfg[side].climbT = Math.max(0, Math.min(1, pct / 100));
+  if (socaRouteCfg[side].target === 'auto') {{
+    const tLado = Object.values(trussObjects).find(t => (t.userData.side || (t.position.x < 0 ? 'L' : 'R')) === side);
+    if (tLado) socaRouteCfg[side].target = tLado.userData.name;
+  }}
+  const lbl = document.getElementById('soca-climb-val');
+  if (lbl) lbl.textContent = `${{pct}}%`;
+  updateCablesAndTable(true);
+}};
 
 function getTargetRunEntries() {{
   if (!selectedRunEntry) return [];
@@ -2483,6 +2561,9 @@ window.eliminarTrussSeleccionado = () => {{
   runEntries.forEach(e => {{
     e.run.route = (e.run.route || []).filter(n => n !== tName);
   }});
+  ['L', 'R'].forEach(sd => {{
+    if (socaRouteCfg[sd]?.target === tName) socaRouteCfg[sd].target = 'auto';
+  }});
   transform.detach();
   (obj.userData.hitMeshes || []).forEach(m => {{
     const idx = draggableMeshes.indexOf(m);
@@ -2499,6 +2580,9 @@ window.eliminarPickSeleccionado = () => {{
   const pName = obj.userData.name;
   runEntries.forEach(e => {{
     e.run.route = (e.run.route || []).filter(n => n !== pName);
+  }});
+  ['L', 'R'].forEach(sd => {{
+    if (socaRouteCfg[sd]?.target === pName) socaRouteCfg[sd].target = 'auto';
   }});
   transform.detach();
   scene.remove(obj);
@@ -2665,6 +2749,39 @@ function updateSelectedHUD() {{
         </div>
       `;
     }}
+    return;
+  }}
+
+  if (selectedSocaSide) {{
+    const sd = selectedSocaSide;
+    const sCfg = socaRouteCfg[sd] || {{ target: 'auto', climbT: 1.0 }};
+    const bo = socaBreakoutObjects[sd];
+    const trussesAll = Object.keys(trussObjects);
+    const picksAll = Object.keys(pickObjects);
+    const optsT = trussesAll.map(t => `<option value="${{t}}" ${{sCfg.target === t ? 'selected' : ''}}>🏗️ ${{t}}</option>`).join('');
+    const optsP = picksAll.map(p => `<option value="${{p}}" ${{sCfg.target === p ? 'selected' : ''}}>⛓️ ${{p}}</option>`).join('');
+    const pct = Math.round((sCfg.climbT !== undefined ? sCfg.climbT : 1.0) * 100);
+
+    box.style.display = 'block';
+    box.innerHTML = `
+      <b>⚡ Cable Socapex Motores (${{sd}})</b> <span class="pill">${{bo?.userData.socaCount || 0}}× Soca</span><br>
+      <span style="color:#9fb3c8;">Elige por qué Truss o Pick sube el Socapex hasta el Breakout:</span>
+      <select onchange="setSocaRouteTarget('${{sd}}', this.value)">
+        <option value="auto" ${{sCfg.target === 'auto' ? 'selected' : ''}}>✨ Auto (seguir desembarco de Audio)</option>
+        <option value="plomo" ${{sCfg.target === 'plomo' ? 'selected' : ''}}>⬇️ A plomo (sin Truss)</option>
+        ${{optsT}}${{optsP}}
+      </select>
+      ${{(trussesAll.length > 0 && sCfg.target !== 'plomo') ? `
+        <div style="margin-top:8px;">
+          <span style="color:#fde047;">Punto de subida en Truss: <b id="soca-climb-val">${{pct}}%</b></span>
+          <input type="range" min="0" max="100" step="5" value="${{pct}}" oninput="setSocaClimbT('${{sd}}', this.value)">
+        </div>
+      ` : ''}}
+      <div class="btn-row">
+        <button class="primary" onclick="reubicarBreakoutOptimo('${{sd}}')">🎯 Breakout en posición óptima</button>
+        <button onclick="setMotorSideMode('${{sd}}', 'directo')">Pasar a Directo CEE16A</button>
+      </div>
+    `;
     return;
   }}
 
@@ -2901,15 +3018,18 @@ renderer.domElement.addEventListener('pointerup', (e) => {{
   mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(mouse, camera);
 
+  // 1) Objetos arrastrables (Racks, Distros, Breakouts, Trusses, Picks, Cajetines)
   const visibleDraggables = draggableMeshes.filter(m => m.visible && (!m.userData.parentGroup || m.userData.parentGroup.visible));
   const hitsObj = raycaster.intersectObjects(visibleDraggables, false);
   if (hitsObj.length > 0) {{
     selectedRunEntry = null;
+    selectedSocaSide = null;
     transform.attach(hitsObj[0].object.userData.parentGroup);
     updateCablesAndTable();
     return;
   }}
 
+  // 2) Cables de Audio
   const visibleCables = cableLines.filter(l => l.visible);
   const hitsCable = raycaster.intersectObjects(visibleCables, false);
   if (hitsCable.length > 0) {{
@@ -2917,15 +3037,30 @@ renderer.domElement.addEventListener('pointerup', (e) => {{
     return;
   }}
 
+  // 3) Cables Socapex de Motores
+  const visibleSoca = socaClickableLines.filter(l => l.visible);
+  const hitsSoca = raycaster.intersectObjects(visibleSoca, false);
+  if (hitsSoca.length > 0) {{
+    selectSocaCable(hitsSoca[0].object.userData.socaSide);
+    return;
+  }}
+
+  // 4) Clic en vacío -> deseleccionar
   if (!transform.dragging) {{
     transform.detach();
     selectedRunEntry = null;
+    selectedSocaSide = null;
     updateCablesAndTable();
   }}
 }});
 
 window.addEventListener('keydown', (e) => {{
-  if (e.key === 'Escape') {{ transform.detach(); selectedRunEntry = null; updateCablesAndTable(); }}
+  if (e.key === 'Escape') {{
+    transform.detach();
+    selectedRunEntry = null;
+    selectedSocaSide = null;
+    updateCablesAndTable();
+  }}
 }});
 
 window.setView = (mode) => {{
@@ -2938,6 +3073,13 @@ window.setView = (mode) => {{
 window.toggleWireframe = () => {{
   solidVisible = !solidVisible;
   applyLayerVisibility();
+}};
+
+let helpAbierta = false;
+window.toggleHelp = () => {{
+  helpAbierta = !helpAbierta;
+  document.getElementById('hud-help-body').style.display = helpAbierta ? 'block' : 'none';
+  document.getElementById('btn-toggle-help').textContent = helpAbierta ? '➖' : '➕';
 }};
 
 let tablaAbierta = false;
