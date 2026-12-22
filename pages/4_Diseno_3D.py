@@ -795,7 +795,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D CENTRALIZADO (SIN SOLAPES + SOCAPEX CLICABLE Y POR TRUSS)
+# 5. VISOR 3D CENTRALIZADO (CEE16A Y SOCAPEX POR TRUSS)
 # ==========================================
 payload = {
     "projectName": nombre_proyecto,
@@ -1718,6 +1718,96 @@ function dibujarLineaFF(pts, colorHex) {{
   ffLines.push(line);
 }}
 
+// --- RUTEO POR CADENA DE TRUSSES / PICKS PARA CABLES DE MOTORES ---
+function getNodeWorldInfo(nodeName) {{
+  if (trussObjects[nodeName]) {{
+    return {{ type: 'truss', pts: getTrussWorldPoints(trussObjects[nodeName]) }};
+  }}
+  if (pickObjects[nodeName]) {{
+    return {{ type: 'pick', pos: pickObjects[nodeName].position.clone() }};
+  }}
+  return null;
+}}
+
+function distPointToNode(info, pt) {{
+  if (info.type === 'truss') return closestDistAlongPolyline(info.pts, pt);
+  return {{ dist: info.pos.distanceTo(pt), point: info.pos.clone(), along: 0, totalLen: 0 }};
+}}
+
+function routeBetweenPointsOnChain(pStart, pEnd, chainNames, yOffset = 0.06) {{
+  const valid = chainNames.filter(n => trussObjects[n] || pickObjects[n]);
+  if (valid.length === 0) return [pStart.clone(), pEnd.clone()];
+
+  let idxStart = 0, bestS = Infinity;
+  let idxEnd = 0, bestE = Infinity;
+  valid.forEach((n, idx) => {{
+    const info = getNodeWorldInfo(n);
+    const dS = distPointToNode(info, pStart).dist;
+    const dE = distPointToNode(info, pEnd).dist;
+    if (dS < bestS) {{ bestS = dS; idxStart = idx; }}
+    if (dE < bestE) {{ bestE = dE; idxEnd = idx; }}
+  }});
+
+  const pts = [pStart.clone()];
+  const step = idxEnd >= idxStart ? 1 : -1;
+
+  for (let k = idxStart; ; k += step) {{
+    const info = getNodeWorldInfo(valid[k]);
+    const prevPt = pts[pts.length - 1];
+
+    if (info.type === 'pick') {{
+      const dJump = prevPt.distanceTo(info.pos);
+      if (dJump > 0.8) {{
+        pts.push(new THREE.Vector3(
+          (prevPt.x + info.pos.x) / 2,
+          Math.max(0.5, Math.min(prevPt.y, info.pos.y) - Math.min(0.4, dJump * 0.15)),
+          (prevPt.z + info.pos.z) / 2
+        ));
+      }}
+      pts.push(info.pos.clone());
+    }} else if (info.type === 'truss') {{
+      const entry = closestDistAlongPolyline(info.pts, k === idxStart ? pStart : prevPt);
+      let exitAlong;
+      if (k === idxEnd) {{
+        exitAlong = closestDistAlongPolyline(info.pts, pEnd).along;
+      }} else {{
+        const nextInfo = getNodeWorldInfo(valid[k + step]);
+        const p0 = info.pts[0];
+        const pLast = info.pts[info.pts.length - 1];
+        const d0 = distPointToNode(nextInfo, p0).dist;
+        const dL = distPointToNode(nextInfo, pLast).dist;
+        exitAlong = (d0 <= dL) ? 0.0 : entry.totalLen;
+      }}
+
+      const segPath = slicePolyline(info.pts, entry.along, exitAlong);
+      const firstPt = new THREE.Vector3(segPath[0].x, segPath[0].y + yOffset, segPath[0].z);
+      const dJump = prevPt.distanceTo(firstPt);
+      if (dJump > 0.8) {{
+        pts.push(new THREE.Vector3(
+          (prevPt.x + firstPt.x) / 2,
+          Math.max(0.5, Math.min(prevPt.y, firstPt.y) - Math.min(0.4, dJump * 0.15)),
+          (prevPt.z + firstPt.z) / 2
+        ));
+      }}
+      segPath.forEach(tp => pts.push(new THREE.Vector3(tp.x, tp.y + yOffset, tp.z)));
+    }}
+
+    if (k === idxEnd) break;
+  }}
+
+  const lastPt = pts[pts.length - 1];
+  const dEnd = lastPt.distanceTo(pEnd);
+  if (dEnd > 0.8) {{
+    pts.push(new THREE.Vector3(
+      (lastPt.x + pEnd.x) / 2,
+      Math.max(0.5, Math.min(lastPt.y, pEnd.y) - Math.min(0.4, dEnd * 0.15)),
+      (lastPt.z + pEnd.z) / 2
+    ));
+  }}
+  pts.push(pEnd.clone());
+  return pts;
+}}
+
 function dibujarLineaMotor(pts, colorHex, socaSide = null) {{
   const line = new THREE.Line(
     new THREE.BufferGeometry().setFromPoints(pts),
@@ -1733,7 +1823,7 @@ function dibujarLineaMotor(pts, colorHex, socaSide = null) {{
   return line;
 }}
 
-// --- 9. CABLEADO DE MOTORES (SOCAPEX CLICABLE QUE SIGUE EL TRUSS DE DESEMBARCO) ---
+// --- 9. CABLEADO DE MOTORES (SOCAPEX Y CEE16A POR TRUSS) ---
 function actualizarCableadoMotores(tbody) {{
   motorCableLines.forEach(l => {{ scene.remove(l); l.geometry.dispose(); }});
   motorCableLines.length = 0;
@@ -1889,21 +1979,26 @@ function actualizarCableadoMotores(tbody) {{
 
       const boPos = boGrp.position.clone();
 
+      // 1) Troncal(es) Socapex: Distro -> subida por el Truss/Pick -> recorre cadena de Trusses -> Breakout
       const ptsSoca = [dPos.clone(), new THREE.Vector3(dPos.x, 0.08, dPos.z)];
       let sDes = 'A plomo';
 
       if (activeTruss) {{
         const wPts = getTrussWorldPoints(activeTruss);
-        const closestBo = closestDistAlongPolyline(wPts, boPos);
-        const climbAlong = closestBo.totalLen * climbT;
-        const tPath = slicePolyline(wPts, climbAlong, closestBo.along);
-        const climbPt = tPath[0];
+        const totalL = medirPuntos(wPts);
+        const climbPt = samplePointAlongPolyline(wPts, totalL * climbT);
 
         ptsSoca.push(new THREE.Vector3(climbPt.x, 0.08, dPos.z));
         ptsSoca.push(new THREE.Vector3(climbPt.x, 0.08, climbPt.z));
-        tPath.forEach(tp => ptsSoca.push(new THREE.Vector3(tp.x, tp.y - 0.14, tp.z)));
-        ptsSoca.push(boPos.clone());
-        sDes = activeTruss.userData.name;
+
+        let socaChain = (audioRunConRuta && (audioRunConRuta.run.route || []).length > 0)
+          ? audioRunConRuta.run.route.filter(n => trussObjects[n] || pickObjects[n])
+          : [activeTruss.userData.name];
+        if (!socaChain.includes(activeTruss.userData.name)) socaChain.push(activeTruss.userData.name);
+
+        const chainPts = routeBetweenPointsOnChain(climbPt, boPos, socaChain, -0.14);
+        chainPts.forEach(tp => ptsSoca.push(tp));
+        sDes = socaChain.join(' → ');
       }} else if (activePick) {{
         const pP = activePick.position;
         ptsSoca.push(new THREE.Vector3(pP.x, 0.08, dPos.z));
@@ -1939,16 +2034,25 @@ function actualizarCableadoMotores(tbody) {{
         side: side
       }});
 
+      // 2) Ramales CEE16A 4-pin rojo: SIEMPRE siguen la cadena de Trusses/Picks (nunca diagonales al aire)
       motoresLado.forEach((m) => {{
+        let chainNames = [];
+        if (m.route && m.route.length > 0) {{
+          chainNames = m.route.filter(n => trussObjects[n] || pickObjects[n]);
+        }}
+        if (chainNames.length === 0 && audioRunConRuta && (audioRunConRuta.run.route || []).length > 0) {{
+          chainNames = audioRunConRuta.run.route.filter(n => trussObjects[n] || pickObjects[n]);
+        }}
+        if (m.source === 'truss' && m.trussGrp && !chainNames.includes(m.trussGrp.userData.name)) {{
+          chainNames.unshift(m.trussGrp.userData.name);
+        }}
+        if (chainNames.length === 0 && activeTruss) {{
+          chainNames = [activeTruss.userData.name];
+        }}
+
         let ptsRamal;
-        if (m.source === 'truss' && m.trussGrp) {{
-          const wPts = getTrussWorldPoints(m.trussGrp);
-          const cA = closestDistAlongPolyline(wPts, boPos);
-          const cB = closestDistAlongPolyline(wPts, m.pos);
-          const segPath = slicePolyline(wPts, cA.along, cB.along);
-          ptsRamal = [boPos.clone()];
-          segPath.forEach(tp => ptsRamal.push(new THREE.Vector3(tp.x, tp.y + 0.05, tp.z)));
-          ptsRamal.push(m.pos.clone());
+        if (chainNames.length > 0) {{
+          ptsRamal = routeBetweenPointsOnChain(boPos, m.pos, chainNames, 0.06);
         }} else {{
           const mid = new THREE.Vector3(
             (boPos.x + m.pos.x) / 2,
@@ -1980,24 +2084,30 @@ function actualizarCableadoMotores(tbody) {{
         }});
       }});
     }} else {{
+      // MODO DIRECTO CEE16A ROJO (recorre la cadena completa de Trusses o baja a plomo si no hay Truss)
       motoresLado.forEach((m) => {{
         const ptsDir = [dPos.clone(), new THREE.Vector3(dPos.x, 0.08, dPos.z)];
         let desTxt = 'A plomo';
 
-        const tRef = (m.trussGrp) || activeTruss;
-        const pRef = activePick;
+        let dirChain = (m.route || []).filter(n => trussObjects[n] || pickObjects[n]);
+        if (m.source === 'truss' && m.trussGrp && !dirChain.includes(m.trussGrp.userData.name)) {{
+          dirChain.unshift(m.trussGrp.userData.name);
+        }}
+        if (dirChain.length === 0 && activeTruss) dirChain = [activeTruss.userData.name];
+
+        const lastDirNode = dirChain.length > 0 ? dirChain[dirChain.length - 1] : null;
+        const tRef = (lastDirNode && trussObjects[lastDirNode]) ? trussObjects[lastDirNode] : null;
+        const pRef = (lastDirNode && pickObjects[lastDirNode]) ? pickObjects[lastDirNode] : activePick;
 
         if (tRef) {{
           const wPts = getTrussWorldPoints(tRef);
-          const closestM = closestDistAlongPolyline(wPts, m.pos);
-          const climbAlong = closestM.totalLen * climbT;
-          const tPath = slicePolyline(wPts, climbAlong, closestM.along);
-          const climbPt = tPath[0];
+          const totalL = medirPuntos(wPts);
+          const climbPt = samplePointAlongPolyline(wPts, totalL * climbT);
           ptsDir.push(new THREE.Vector3(climbPt.x, 0.08, dPos.z));
           ptsDir.push(new THREE.Vector3(climbPt.x, 0.08, climbPt.z));
-          tPath.forEach(tp => ptsDir.push(new THREE.Vector3(tp.x, tp.y - 0.15, tp.z)));
-          ptsDir.push(m.pos.clone());
-          desTxt = tRef.userData.name;
+          const chainPts = routeBetweenPointsOnChain(climbPt, m.pos, dirChain, -0.15);
+          chainPts.forEach(tp => ptsDir.push(tp));
+          desTxt = dirChain.join(' → ');
         }} else if (pRef) {{
           const pP = pRef.position;
           ptsDir.push(new THREE.Vector3(pP.x, 0.08, dPos.z));
