@@ -395,10 +395,6 @@ def generar_touring_desde_csv(total_etapas):
 
 
 def cruzar_dxf_y_csv(sistemas_dxf, csv_info, racks_df):
-    """
-    Garantiza que el 100% de los arrays, delays y subs volados/suelo detectados en el DXF
-    tengan su fila de cableado y motores (soporte completo para 360°, múltiples arrays y delays).
-    """
     sistemas = [dict(s) for s in sistemas_dxf]
     racks_l = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if float(r["Y"]) < 0]
     racks_r = [{"name": r["Touring"], "libres": int(r["Etapas"]) * 4} for _, r in racks_df.iterrows() if float(r["Y"]) >= 0]
@@ -563,8 +559,7 @@ with st.sidebar:
     st.header("📂 2. Nuevo Diseño (ArrayCalc)")
     archivo_dxf = st.file_uploader("Geometría (.dxf)", type=["dxf"])
     archivo_csv = st.file_uploader("PartsList / PartsDetailed (.csv)", type=["csv"])
-    umbral_cm = st.number_input("Separación mín. entre arrays DXF (cm)", min_value=1, max_value=30, value=4, step=1,
-                                help="Baja este valor si dos arrays muy juntos en una esquina se fusionan en uno solo.")
+    umbral_cm = st.number_input("Separación mín. entre arrays DXF (cm)", min_value=1, max_value=30, value=4, step=1)
     separar_suelo = st.checkbox("Separar cada sub de suelo", value=False)
 
     stg_def = proyecto_cargado.get("stage", {}) if proyecto_cargado else {}
@@ -579,10 +574,20 @@ with st.sidebar:
     esc_alto_z = c3.number_input("Alto Z", value=float(stg_def.get("altoZ", 1.2)), step=0.2, key=f"ez_{proj_tag}")
 
     st.markdown("---")
-    st.header("🔌 4. Márgenes de Cable")
+    st.header("🔌 4. Márgenes y Regla Motores")
     margen_coca = st.number_input("Coca / peinado (m)", value=float(mrg_def.get("coca", 4.0)), step=0.5, key=f"mc_{proj_tag}")
     seno_pick = st.number_input("Comba Pick / Salto (m)", value=float(mrg_def.get("senoPick", 1.5)), step=0.5, key=f"sp_{proj_tag}")
     margen_motor = st.number_input("Margen en punto de motor (m)", value=float(mrg_def.get("motor", 1.0)), step=0.5, key=f"mm_{proj_tag}")
+    regla_resto_mot = st.selectbox(
+        "Motores sobrantes en zona (ej. 6 = 4 + 2)",
+        [
+            "Auto: 2 CEE directos (pasan a Soca si añades Pick/Truss)",
+            "Todo Socapex (dejar 2 vías libres de spare)"
+        ],
+        index=0,
+        key=f"rm_{proj_tag}"
+    )
+    default_soca_policy = "auto_cee_then_soca" if "Auto" in regla_resto_mot else "all_soca"
 
 # ==========================================
 # 4. ESTADO VACÍO vs PROYECTO CARGADO (.json o .dxf+.csv)
@@ -652,7 +657,7 @@ else:
             }
             st.session_state.combo_id = combo_id
 
-        st.info(f"💾 **Proyecto cargado:** `{archivo_proyecto.name}` · Sistemas ({len(st.session_state.sistemas_v5)}), Trusses ({len(saved_state_3d['trusses'])}), Picks ({len(saved_state_3d['picks'])}) y configuración de motores restaurados.")
+        st.info(f"💾 **Proyecto cargado:** `{archivo_proyecto.name}` · Sistemas ({len(st.session_state.sistemas_v5)}), Trusses ({len(saved_state_3d['trusses'])}), Picks ({len(saved_state_3d['picks'])}) restaurados.")
     else:
         csv_name = archivo_csv.name if archivo_csv is not None else "NOCSV"
         combo_id = f"{archivo_dxf.name}__{csv_name}__{separar_suelo}__{umbral_cm}"
@@ -877,7 +882,7 @@ else:
         st.success(f"✅ **Patch cuadrado:** {total_usados}/{total_cap} canales usados en {len(racks_list)} Touring Racks.")
 
 # ==========================================
-# 5. VISOR 3D (MULTI-CAJETÍN SOCAPEX + CONTROL POR MOTOR)
+# 5. VISOR 3D (CAJETINES ANCLADOS A FRAME/TRUSS/PICK + AUTO CEE->SOCA)
 # ==========================================
 payload = {
     "projectName": nombre_proyecto,
@@ -885,6 +890,7 @@ payload = {
     "margenCoca": margen_coca,
     "senoPick": seno_pick,
     "margenMotor": margen_motor,
+    "defaultSocaPolicy": default_soca_policy,
     "plomoLabel": DESEMBARCO_PLOMO,
     "meshes": mallas_dxf,
     "racks": racks_list,
@@ -913,11 +919,11 @@ html_threejs = f"""
     border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
     padding: 8px 10px; backdrop-filter: blur(6px); font-size: 12px;
   }}
-  #hud-help {{ top: 12px; left: 12px; max-width: 410px; z-index: 25; line-height: 1.45; }}
+  #hud-help {{ top: 12px; left: 12px; max-width: 420px; z-index: 25; line-height: 1.45; }}
   #hud-views {{ top: 12px; right: 12px; display: flex; gap: 5px; flex-wrap: wrap; max-width: calc(100vw - 210px); justify-content: flex-end; z-index: 15; }}
   #hud-layers {{ top: 58px; right: 12px; width: 255px; display: none; z-index: 30; line-height: 1.5; }}
-  #hud-selected {{ bottom: 12px; left: 12px; width: 405px; max-height: 540px; overflow-y: auto; display: none; z-index: 20; line-height: 1.45; }}
-  #hud-table {{ bottom: 12px; right: 12px; max-width: 670px; z-index: 15; }}
+  #hud-selected {{ bottom: 12px; left: 12px; width: 410px; max-height: 540px; overflow-y: auto; display: none; z-index: 20; line-height: 1.45; }}
+  #hud-table {{ bottom: 12px; right: 12px; max-width: 680px; z-index: 15; }}
   button {{
     background: #263042; color: #fff; border: 1px solid #3c4b66;
     border-radius: 5px; padding: 4px 8px; cursor: pointer; font-size: 11px; font-weight: 600;
@@ -973,9 +979,9 @@ html_threejs = f"""
       <button id="btn-toggle-help" type="button" style="padding:2px 6px;">➕</button>
     </div>
     <div id="hud-help-body" style="display:none; margin-top:6px; border-top:1px solid rgba(255,255,255,0.1); padding-top:6px;">
-      • <b>Clic en punto de motor (<span style="color:#ef4444;">● rojo</span>)</b> → cambiar Cajetín Soca, pasar por Pick/Truss o dejar en <b>Spare</b>.<br>
-      • <b>Clic en <span style="color:#f97316;">Cajetín Soca</span></b> → moverlo, asignar Control Motores y Truss de subida.<br>
-      • <b>Clic en cable audio</b> → crear/encadenar <span style="color:#c4b5fd;">Trusses</span>, <span style="color:#f1c40f;">Pick</span> o cambiar 1/2 motores.<br>
+      • <b>Cajetines Soca (<span style="color:#f97316;">■ naranja</span>)</b>: siempre anclados a un Frame, Pick o Truss (nunca en el aire).<br>
+      • <b>Regla Auto (6 mot = 4+2):</b> sin Pick/Truss van 1 Soca + 2 CEE directos; si añades Pick o Truss pasan automáticamente a <b>2× Socapex</b>.<br>
+      • <b>Clic en punto motor (<span style="color:#ef4444;">● rojo</span>)</b> → cambiar Cajetín, pasar por Pick/Truss o dejar en <b>Spare</b>.<br>
       • <b>Audio:</b>
         <span style="color:#38bdf8;">■ LK25</span> &nbsp;
         <span style="color:#fb923c;">■ NLT8</span> &nbsp;
@@ -1179,7 +1185,7 @@ DATA.racks.forEach((rk) => {{
   rackObjects[rk.name] = group;
 }});
 
-// --- 3B. CONTROLES DE MOTORES (DISTRO L Y R) + CAJETINES SOCAPEX DINÁMICOS ---
+// --- 3B. CONTROLES DE MOTORES (DISTRO L Y R) + CAJETINES SOCAPEX ANCLADOS ---
 const motorCableLines = [];
 const socaClickableLines = [];
 const motorClickableMeshes = [];
@@ -1200,7 +1206,10 @@ let motorReportRows = [];
   motorDistroObjects[md.side] = grp;
 }});
 
-function createSocaBreakout(name, posThree, distroSide = 'L', routeTarget = 'auto', climbT = 1.0, manualMoved = false) {{
+function createSocaBreakout(
+  name, posThree, distroSide = 'L', routeTarget = 'auto', climbT = 1.0,
+  manualMoved = false, socaPolicy = null, anchorSys = ''
+) {{
   const boGrp = new THREE.Group();
   boGrp.position.copy(posThree);
   const boGeo = new THREE.BoxGeometry(0.42, 0.24, 0.30);
@@ -1215,9 +1224,14 @@ function createSocaBreakout(name, posThree, distroSide = 'L', routeTarget = 'aut
     routeTarget: routeTarget,
     climbT: climbT,
     manualMoved: manualMoved,
+    socaPolicy: socaPolicy || DATA.defaultSocaPolicy || 'auto_cee_then_soca',
+    anchorSys: anchorSys,
     hitMesh: boMesh,
     motorCount: 0,
-    socaCount: 0
+    socaCount: 0,
+    spareChannels: 0,
+    directOverflowCount: 0,
+    anchorLabel: anchorSys || 'Frame'
   }};
   boMesh.userData = {{ parentGroup: boGrp }};
   scene.add(boGrp);
@@ -1533,44 +1547,84 @@ DATA.runs.forEach((run, i) => {{
   cableLines.push(line);
 }});
 
-// --- 8B. INICIALIZAR O RESTAURAR CAJETINES SOCAPEX Y MOTORES ---
+// --- 8B. CLUSTERING ESPACIAL REAL POR ESQUINAS/ZONAS (SIN CAJETINES EN EL AIRE) ---
 function autoInicializarCajetinesSocapex() {{
   const flownArr = DATA.systems.filter(s => s.flown);
   if (flownArr.length === 0) return;
 
-  ['L', 'R'].forEach(side => {{
-    const sideArr = flownArr.filter(s => s.side === side);
-    if (sideArr.length === 0) return;
-    sideArr.sort((a, b) => a.origin[0] - b.origin[0]);
+  const visited = new Array(flownArr.length).fill(false);
+  const clusters = [];
 
-    const motPorLado = sideArr.reduce((acc, s) => acc + (s.motors !== undefined ? s.motors : 2), 0);
-    if (motPorLado < 4) return;
+  for (let i = 0; i < flownArr.length; i++) {{
+    if (visited[i]) continue;
+    const queue = [i];
+    visited[i] = true;
+    const comp = [];
+    while (queue.length > 0) {{
+      const u = queue.shift();
+      comp.push(flownArr[u]);
+      const pU = sysOrigins[flownArr[u].name];
+      for (let v = 0; v < flownArr.length; v++) {{
+        if (!visited[v]) {{
+          const pV = sysOrigins[flownArr[v].name];
+          const dHoriz = Math.hypot(pU.x - pV.x, pU.z - pV.z);
+          if (dHoriz <= 5.0) {{
+            visited[v] = true;
+            queue.push(v);
+          }}
+        }}
+      }}
+    }}
+    clusters.push(comp);
+  }}
 
-    const step = 2;
-    for (let i = 0; i < sideArr.length; i += step) {{
-      const chunk = sideArr.slice(i, i + step);
-      const center = new THREE.Vector3();
-      chunk.forEach(s => center.add(sysOrigins[s.name]));
-      center.divideScalar(chunk.length);
-      center.y = Math.max(1.0, center.y - 0.35);
+  clusters.forEach((comp) => {{
+    const totalMot = comp.reduce((acc, s) => acc + (s.motors !== undefined ? s.motors : 2), 0);
+    const cent = new THREE.Vector3();
+    comp.forEach(s => cent.add(sysOrigins[s.name]));
+    cent.divideScalar(comp.length);
 
-      const boName = `Cajetín Soca ${{side}}${{boCounter++}}`;
-      createSocaBreakout(boName, center, side, 'auto', 1.0, false);
+    let anchorHang = comp[0];
+    let bestD = Infinity;
+    comp.forEach(s => {{
+      const d = sysOrigins[s.name].distanceTo(cent);
+      if (d < bestD) {{ bestD = d; anchorHang = s; }}
+    }});
 
-      chunk.forEach(s => {{
+    const side = cent.x < 0 ? 'L' : 'R';
+    if (totalMot < 4) {{
+      comp.forEach(s => {{
         const nM = s.motors !== undefined ? s.motors : 2;
         for (let k = 1; k <= nM; k++) {{
-          const mId = `arr::${{s.name}}::M${{k}}`;
-          motorConfigs[mId] = {{
+          motorConfigs[`arr::${{s.name}}::M${{k}}`] = {{
             status: 'active',
-            feedType: 'breakout',
-            breakoutId: boName,
+            feedType: 'direct',
+            breakoutId: '',
             distroSide: side,
             routeMode: 'auto'
           }};
         }}
       }});
+      return;
     }}
+
+    const anchorPos = sysOrigins[anchorHang.name].clone();
+    anchorPos.y = Math.max(1.0, anchorPos.y - 0.15);
+    const boName = `Cajetín Soca ${{side}}${{boCounter++}}`;
+    createSocaBreakout(boName, anchorPos, side, 'auto', 1.0, false, DATA.defaultSocaPolicy, anchorHang.name);
+
+    comp.forEach(s => {{
+      const nM = s.motors !== undefined ? s.motors : 2;
+      for (let k = 1; k <= nM; k++) {{
+        motorConfigs[`arr::${{s.name}}::M${{k}}`] = {{
+          status: 'active',
+          feedType: 'breakout',
+          breakoutId: boName,
+          distroSide: side,
+          routeMode: 'auto'
+        }};
+      }}
+    }});
   }});
 }}
 
@@ -1595,7 +1649,8 @@ if (DATA.savedState) {{
     st.socaBreakoutsList.forEach(bo => {{
       createSocaBreakout(
         bo.name, acToThree(bo.pos), bo.distroSide || 'L',
-        bo.routeTarget || 'auto', bo.climbT !== undefined ? bo.climbT : 1.0, !!bo.manualMoved
+        bo.routeTarget || 'auto', bo.climbT !== undefined ? bo.climbT : 1.0,
+        !!bo.manualMoved, bo.socaPolicy || DATA.defaultSocaPolicy, bo.anchorSys || ''
       );
       const m = bo.name.match(/(\d+)$/);
       if (m) boCounter = Math.max(boCounter, parseInt(m[1]) + 1);
@@ -1632,7 +1687,9 @@ function applyLayerVisibility() {{
   Object.values(pickObjects).forEach(g => g.visible = LAYERS.trusses);
 
   Object.values(motorDistroObjects).forEach(g => g.visible = LAYERS.motores);
-  Object.values(socaBreakouts).forEach(g => g.visible = LAYERS.motores);
+  Object.values(socaBreakouts).forEach(g => {{
+    g.visible = LAYERS.motores && (g.userData.socaPolicy !== 'all_direct');
+  }});
   motorCableLines.forEach(l => l.visible = LAYERS.motores);
   motorClickableMeshes.forEach(d => d.visible = LAYERS.motores);
 
@@ -1709,6 +1766,8 @@ window.saveProjectJSON = () => {{
     routeTarget: bo.userData.routeTarget || 'auto',
     climbT: bo.userData.climbT !== undefined ? bo.userData.climbT : 1.0,
     manualMoved: !!bo.userData.manualMoved,
+    socaPolicy: bo.userData.socaPolicy || 'auto_cee_then_soca',
+    anchorSys: bo.userData.anchorSys || '',
     pos: threeToAc(bo.position)
   }}));
 
@@ -1736,7 +1795,7 @@ window.saveProjectJSON = () => {{
   }}
 
   const projectObj = {{
-    version: 2,
+    version: 3,
     savedAt: new Date().toISOString(),
     projectName: DATA.projectName || 'Diseno_3D',
     stage: DATA.stage,
@@ -1966,31 +2025,30 @@ function dibujarLineaMotor(pts, colorHex, boNameForSoca = null) {{
 
 function ensureMotorConfig(m) {{
   if (!motorConfigs[m.id]) {{
-    const sideBos = Object.values(socaBreakouts).filter(b => b.userData.distroSide === m.side);
     let bestBo = null;
     let bestD = Infinity;
-    sideBos.forEach(b => {{
-      const d = b.position.distanceTo(m.pos);
+    Object.values(socaBreakouts).forEach(b => {{
+      const d = Math.hypot(b.position.x - m.pos.x, b.position.z - m.pos.z);
       if (d < bestD) {{ bestD = d; bestBo = b; }}
     }});
+    const enMismaZona = (bestBo && bestD <= 6.5);
     motorConfigs[m.id] = {{
       status: 'active',
-      feedType: bestBo ? 'breakout' : 'direct',
-      breakoutId: bestBo ? bestBo.userData.name : '',
+      feedType: enMismaZona ? 'breakout' : 'direct',
+      breakoutId: enMismaZona ? bestBo.userData.name : '',
       distroSide: m.side,
       routeMode: 'auto'
     }};
   }}
   const cfg = motorConfigs[m.id];
   if (cfg.feedType === 'breakout' && !socaBreakouts[cfg.breakoutId]) {{
-    const anyBo = Object.values(socaBreakouts)[0];
-    if (anyBo) cfg.breakoutId = anyBo.userData.name;
-    else cfg.feedType = 'direct';
+    cfg.feedType = 'direct';
+    cfg.breakoutId = '';
   }}
   return cfg;
 }}
 
-// --- 9. MOTOR DE CABLEADO DE MOTORES (MULTI-CAJETÍN + PER-MOTOR + SPARE) ---
+// --- 9. MOTOR DE CABLEADO DE MOTORES (ANCLADO A FRAME/PICK/TRUSS + AUTO CEE->SOCA) ---
 function actualizarCableadoMotores(tbody) {{
   motorCableLines.forEach(l => {{ scene.remove(l); l.geometry.dispose(); }});
   motorCableLines.length = 0;
@@ -2087,12 +2145,18 @@ function actualizarCableadoMotores(tbody) {{
   Object.values(socaBreakouts).forEach(bo => {{
     bo.userData.motorCount = 0;
     bo.userData.socaCount = 0;
+    bo.userData.spareChannels = 0;
+    bo.userData.directOverflowCount = 0;
     bo.userData.assignedMotors = [];
+    bo.userData.socaMotors = [];
+    bo.userData.overflowDirectMotors = [];
   }});
 
+  // 1) Dibujar cada punto de motor clicable y agrupar por cajetín
   allMotors.forEach(m => {{
     const cfg = ensureMotorConfig(m);
     m.cfg = cfg;
+    m.effectiveFeed = cfg.feedType;
     currentMotorMap[m.id] = m;
 
     const isSel = (selectedMotorId === m.id);
@@ -2123,19 +2187,11 @@ function actualizarCableadoMotores(tbody) {{
     }}
   }});
 
+  // 2) Evaluar cada Cajetín Soca: anclaje físico (Truss / Pick / Frame) + regla Auto CEE->Soca
   Object.values(socaBreakouts).forEach(bo => {{
-    const nMot = bo.userData.motorCount;
-    const nSoca = nMot > 0 ? Math.ceil(nMot / 4) : 0;
-    bo.userData.socaCount = nSoca;
-
-    const side = bo.userData.distroSide || 'L';
-    const distroGrp = motorDistroObjects[side];
-    if (distroGrp) distroGrp.userData.lastSocaCount += nSoca;
-    if (!distroGrp || nSoca === 0) return;
-
-    const dPos = distroGrp.position.clone();
-    dPos.y = Math.max(0.5, dPos.y + 0.5);
-    const boPos = bo.position.clone();
+    const assigned = bo.userData.assignedMotors;
+    const nTotal = assigned.length;
+    const policy = bo.userData.socaPolicy || 'auto_cee_then_soca';
 
     const rTarget = bo.userData.routeTarget || 'auto';
     let climbT = bo.userData.climbT !== undefined ? bo.userData.climbT : 1.0;
@@ -2150,7 +2206,7 @@ function actualizarCableadoMotores(tbody) {{
       if (trussObjects[rTarget]) {{ activeTruss = trussObjects[rTarget]; socaChain = [rTarget]; }}
       else if (pickObjects[rTarget]) {{ activePick = pickObjects[rTarget]; }}
     }} else {{
-      const mConRuta = bo.userData.assignedMotors.find(m => (m.audioRoute || []).length > 0);
+      const mConRuta = assigned.find(m => (m.audioRoute || []).length > 0);
       if (mConRuta) {{
         socaChain = mConRuta.audioRoute.filter(n => trussObjects[n] || pickObjects[n]);
         const lastN = socaChain[socaChain.length - 1];
@@ -2162,6 +2218,77 @@ function actualizarCableadoMotores(tbody) {{
         }}
       }}
     }}
+
+    const hasPickOrTruss = !!(activeTruss || activePick || assigned.some(m => m.source === 'truss' || m.source === 'pick'));
+
+    if (!bo.userData.manualMoved && nTotal > 0) {{
+      if (activeTruss) {{
+        const wPts = getTrussWorldPoints(activeTruss);
+        const cent = new THREE.Vector3();
+        assigned.forEach(m => cent.add(m.pos));
+        cent.divideScalar(nTotal);
+        const p0 = wPts[0], pEnd = wPts[wPts.length - 1];
+        const anchorPt = (p0.distanceTo(cent) <= pEnd.distanceTo(cent) ? p0 : pEnd).clone();
+        anchorPt.y = Math.max(1.0, anchorPt.y - 0.25);
+        bo.position.copy(anchorPt);
+        bo.userData.anchorLabel = activeTruss.userData.name;
+      }} else if (activePick) {{
+        const pP = activePick.position.clone();
+        pP.y = Math.max(1.0, pP.y - 0.30);
+        bo.position.copy(pP);
+        bo.userData.anchorLabel = activePick.userData.name;
+      }} else if (bo.userData.anchorSys && sysOrigins[bo.userData.anchorSys]) {{
+        const pF = sysOrigins[bo.userData.anchorSys].clone();
+        pF.y = Math.max(1.0, pF.y - 0.15);
+        bo.position.copy(pF);
+        bo.userData.anchorLabel = `Frame ${{bo.userData.anchorSys}}`;
+      }}
+    }}
+
+    let nSoca = 0;
+    let socaList = [];
+    let overflowDirect = [];
+
+    if (nTotal === 0 || policy === 'all_direct') {{
+      nSoca = 0;
+      overflowDirect = assigned.slice();
+    }} else if (policy === 'all_soca' || hasPickOrTruss) {{
+      nSoca = Math.ceil(nTotal / 4);
+      socaList = assigned.slice();
+    }} else {{
+      const fullBlocks = Math.floor(nTotal / 4);
+      const rem = nTotal % 4;
+      if (rem === 0) {{
+        nSoca = fullBlocks;
+        socaList = assigned.slice();
+      }} else if (rem <= 2) {{
+        nSoca = fullBlocks;
+        const cut = fullBlocks * 4;
+        socaList = assigned.slice(0, cut);
+        overflowDirect = assigned.slice(cut);
+      }} else {{
+        nSoca = fullBlocks + 1;
+        socaList = assigned.slice();
+      }}
+    }}
+
+    bo.userData.socaCount = nSoca;
+    bo.userData.socaMotors = socaList;
+    bo.userData.overflowDirectMotors = overflowDirect;
+    bo.userData.directOverflowCount = overflowDirect.length;
+    bo.userData.spareChannels = Math.max(0, nSoca * 4 - socaList.length);
+
+    socaList.forEach(m => {{ m.effectiveFeed = 'breakout'; }});
+    overflowDirect.forEach(m => {{ m.effectiveFeed = 'direct'; }});
+
+    const side = bo.userData.distroSide || 'L';
+    const distroGrp = motorDistroObjects[side];
+    if (distroGrp) distroGrp.userData.lastSocaCount += nSoca;
+    if (!distroGrp || nSoca === 0) return;
+
+    const dPos = distroGrp.position.clone();
+    dPos.y = Math.max(0.5, dPos.y + 0.5);
+    const boPos = bo.position.clone();
 
     const ptsSoca = [dPos.clone(), new THREE.Vector3(dPos.x, 0.08, dPos.z)];
     let sDes = 'A plomo';
@@ -2187,6 +2314,7 @@ function actualizarCableadoMotores(tbody) {{
       ptsSoca.push(new THREE.Vector3(boPos.x, 0.08, dPos.z));
       ptsSoca.push(new THREE.Vector3(boPos.x, 0.08, boPos.z));
       ptsSoca.push(boPos.clone());
+      sDes = `A plomo (${{bo.userData.anchorLabel}})`;
     }}
 
     const socaCol = (selectedBoNameForSoca === bo.userData.name) ? '#ffffff' : '#eab308';
@@ -2194,10 +2322,11 @@ function actualizarCableadoMotores(tbody) {{
     const dSoca = medirPuntos(ptsSoca);
     const totSoca = dSoca + DATA.margenCoca;
     const tiroSoca = redondearSocapex(totSoca);
+    const spareTxt = bo.userData.spareChannels > 0 ? ` · ${{bo.userData.spareChannels}} spare` : '';
 
     motorReportRows.push({{
       sys: `${{bo.userData.name}} (Socapex)`,
-      mat: `${{nSoca}}× Soca (${{nMot}} mot)`,
+      mat: `${{nSoca}}× Soca (${{socaList.length}} mot${{spareTxt}})`,
       des: sDes,
       rack: distroGrp.userData.name,
       cable: 'Socapex Motor (4 mot)',
@@ -2212,6 +2341,7 @@ function actualizarCableadoMotores(tbody) {{
     }});
   }});
 
+  // 3) Ramales CEE16A 4-pin rojo para cada motor activo
   allMotors.forEach(m => {{
     const cfg = m.cfg;
     if (cfg.status === 'spare') {{
@@ -2246,7 +2376,7 @@ function actualizarCableadoMotores(tbody) {{
       }}
     }}
 
-    if (cfg.feedType === 'breakout' && socaBreakouts[cfg.breakoutId]) {{
+    if (m.effectiveFeed === 'breakout' && socaBreakouts[cfg.breakoutId]) {{
       const bo = socaBreakouts[cfg.breakoutId];
       const boPos = bo.position.clone();
       let ptsRamal;
@@ -2255,7 +2385,7 @@ function actualizarCableadoMotores(tbody) {{
       }} else {{
         const mid = new THREE.Vector3(
           (boPos.x + m.pos.x) / 2,
-          Math.max(0.5, Math.min(boPos.y, m.pos.y) - 0.35),
+          Math.max(0.5, Math.min(boPos.y, m.pos.y) - 0.30),
           (boPos.z + m.pos.z) / 2
         );
         ptsRamal = [boPos.clone(), mid, m.pos.clone()];
@@ -2284,7 +2414,8 @@ function actualizarCableadoMotores(tbody) {{
         motorId: m.id
       }});
     }} else {{
-      const dSide = cfg.distroSide || m.side;
+      const boRef = socaBreakouts[cfg.breakoutId];
+      const dSide = (boRef ? boRef.userData.distroSide : null) || cfg.distroSide || m.side;
       const distroGrp = motorDistroObjects[dSide] || Object.values(motorDistroObjects)[0];
       if (!distroGrp) return;
       const dPos = distroGrp.position.clone();
@@ -2644,9 +2775,8 @@ window.crearCajetinParaMotor = (motorId) => {{
   LAYERS.motores = true;
   const boName = `Cajetín Soca ${{m.side}}${{boCounter++}}`;
   const pos3 = m.pos.clone();
-  pos3.y = Math.max(1.0, pos3.y - 0.5);
-  pos3.z -= 1.0;
-  const newBo = createSocaBreakout(boName, pos3, m.side, 'auto', 1.0, true);
+  pos3.y = Math.max(1.0, pos3.y - 0.35);
+  const newBo = createSocaBreakout(boName, pos3, m.side, 'auto', 1.0, true, DATA.defaultSocaPolicy, '');
   motorConfigs[motorId].status = 'active';
   motorConfigs[motorId].feedType = 'breakout';
   motorConfigs[motorId].breakoutId = boName;
@@ -2673,7 +2803,7 @@ window.crearNuevoCajetinDesdeDistro = (side) => {{
   const boName = `Cajetín Soca ${{side}}${{boCounter++}}`;
   const dGrp = motorDistroObjects[side];
   const pos3 = dGrp ? dGrp.position.clone().add(new THREE.Vector3(0, 6.0, 3.0)) : new THREE.Vector3(side === 'L' ? -6 : 6, 6, 0);
-  const newBo = createSocaBreakout(boName, pos3, side, 'auto', 1.0, true);
+  const newBo = createSocaBreakout(boName, pos3, side, 'auto', 1.0, true, DATA.defaultSocaPolicy, '');
   transform.attach(newBo);
   updateCablesAndTable();
 }};
@@ -2685,10 +2815,18 @@ window.setBoDistroSide = (boName, side) => {{
   updateCablesAndTable();
 }};
 
+window.setBoPolicy = (boName, policy) => {{
+  const bo = socaBreakouts[boName];
+  if (!bo) return;
+  bo.userData.socaPolicy = policy;
+  updateCablesAndTable();
+}};
+
 window.setBoRouteTarget = (boName, target) => {{
   const bo = socaBreakouts[boName];
   if (!bo) return;
   bo.userData.routeTarget = target;
+  bo.userData.manualMoved = false;
   updateCablesAndTable();
 }};
 
@@ -2706,16 +2844,10 @@ window.setBoClimbT = (boName, valPct) => {{
   updateCablesAndTable(true);
 }};
 
-window.centrarCajetinEnSusMotores = (boName) => {{
+window.reubicarCajetinEnAnclaje = (boName) => {{
   const bo = socaBreakouts[boName];
   if (!bo) return;
-  const list = bo.userData.assignedMotors || [];
-  if (list.length === 0) return;
-  const c = new THREE.Vector3();
-  list.forEach(m => c.add(m.pos));
-  c.divideScalar(list.length);
-  c.y = Math.max(1.0, c.y - 0.35);
-  bo.position.copy(c);
+  bo.userData.manualMoved = false;
   updateCablesAndTable();
 }};
 
@@ -3043,19 +3175,35 @@ function updateSelectedHUD() {{
       const boName = obj.userData.name;
       const nM = obj.userData.motorCount;
       const nS = obj.userData.socaCount;
+      const nSp = obj.userData.spareChannels || 0;
+      const nDir = obj.userData.directOverflowCount || 0;
       const sd = obj.userData.distroSide || 'L';
+      const pol = obj.userData.socaPolicy || 'auto_cee_then_soca';
       const rT = obj.userData.routeTarget || 'auto';
       const pct = Math.round((obj.userData.climbT !== undefined ? obj.userData.climbT : 1.0) * 100);
       const trussesAll = Object.keys(trussObjects);
       const picksAll = Object.keys(pickObjects);
       const optsT = trussesAll.map(t => `<option value="${{t}}" ${{rT === t ? 'selected' : ''}}>🏗️ ${{t}}</option>`).join('');
       const optsP = picksAll.map(p => `<option value="${{p}}" ${{rT === p ? 'selected' : ''}}>⛓️ ${{p}}</option>`).join('');
-      const warnCap = nM > 4 ? `<div class="warn-txt">⚠️ ${{nM}} motores asignados (requiere ${{nS}}× Socapex)</div>` : '';
+
+      const infoDetalle = nDir > 0
+        ? `<span style="color:#fb923c;">${{nS}}× Soca + ${{nDir}}× CEE16A directos (pasan a Soca si añades Pick/Truss)</span>`
+        : `<span style="color:#fde047;">${{nS}}× Soca (${{nM}} mot${{nSp > 0 ? ` · ${{nSp}} vías spare` : ''}})</span>`;
 
       box.style.display = 'block';
       box.innerHTML = `
-        <b>🔌 ${{boName}}</b> <span class="pill">${{nM}}/4 mot · ${{nS}}× Soca</span><br>
-        ${{warnCap}}
+        <b>🔌 ${{boName}}</b> <span class="pill">Anclado: ${{obj.userData.anchorLabel}}</span><br>
+        ${{infoDetalle}}
+
+        <div class="ctrl-row">
+          <span>Reparto zona:</span>
+          <span>
+            <button class="${{pol === 'auto_cee_then_soca' ? 'active' : ''}}" onclick="setBoPolicy('${{boName}}', 'auto_cee_then_soca')" title="Si sobran 1-2 mot sin Pick/Truss van por CEE; con Pick/Truss pasan a Soca">Auto CEE→Soca</button>
+            <button class="${{pol === 'all_soca' ? 'active' : ''}}" onclick="setBoPolicy('${{boName}}', 'all_soca')" title="Todo en Socapex dejando vías libres de spare">Todo Soca</button>
+            <button class="${{pol === 'all_direct' ? 'active' : ''}}" onclick="setBoPolicy('${{boName}}', 'all_direct')">Directo CEE</button>
+          </span>
+        </div>
+
         <div class="ctrl-row">
           <span>Alimentado desde:</span>
           <span>
@@ -3063,8 +3211,9 @@ function updateSelectedHUD() {{
             <button class="${{sd === 'R' ? 'active' : ''}}" onclick="setBoDistroSide('${{boName}}', 'R')">Control R</button>
           </span>
         </div>
+
         <select onchange="setBoRouteTarget('${{boName}}', this.value)">
-          <option value="auto" ${{rT === 'auto' ? 'selected' : ''}}>✨ Subida Auto (seguir Truss de sus motores)</option>
+          <option value="auto" ${{rT === 'auto' ? 'selected' : ''}}>✨ Subida Auto (seguir Truss/Pick o Frame)</option>
           <option value="plomo" ${{rT === 'plomo' ? 'selected' : ''}}>⬇️ Subida A plomo (sin Truss)</option>
           ${{optsT}}${{optsP}}
         </select>
@@ -3076,7 +3225,7 @@ function updateSelectedHUD() {{
         ` : ''}}
         <span style="color:#9fb3c8; font-size:10px; display:block; margin-top:4px;">X:${{ac[0].toFixed(2)}}m | Y:${{ac[1].toFixed(2)}}m | Z:${{ac[2].toFixed(2)}}m</span>
         <div class="btn-row">
-          <button class="primary" onclick="centrarCajetinEnSusMotores('${{boName}}')">🎯 Centrar en sus motores</button>
+          <button class="primary" onclick="reubicarCajetinEnAnclaje('${{boName}}')">🎯 Reanclar a Frame/Truss</button>
           <button class="danger" onclick="eliminarCajetinSoca('${{boName}}')">🗑️ Eliminar</button>
         </div>
       `;
@@ -3208,8 +3357,7 @@ function updateSelectedHUD() {{
 
     const boOpts = Object.values(socaBreakouts).map(bo => {{
       const cnt = bo.userData.motorCount;
-      const flag = cnt >= 4 && curFeedVal !== bo.userData.name ? ' ⚠️' : '';
-      return `<option value="${{bo.userData.name}}" ${{curFeedVal === bo.userData.name ? 'selected' : ''}}>🔌 ${{bo.userData.name}} (${{cnt}}/4 mot)${{flag}}</option>`;
+      return `<option value="${{bo.userData.name}}" ${{curFeedVal === bo.userData.name ? 'selected' : ''}}>🔌 ${{bo.userData.name}} (${{cnt}} mot · ${{bo.userData.socaCount}}× Soca)</option>`;
     }}).join('');
 
     const trussesAll = Object.keys(trussObjects);
@@ -3219,7 +3367,7 @@ function updateSelectedHUD() {{
 
     box.style.display = 'block';
     box.innerHTML = `
-      <b>⛓️ Punto Motor: ${{m.label}}</b> <span class="pill">${{isSpare ? 'SPARE' : 'ACTIVO'}}</span><br>
+      <b>⛓️ Punto Motor: ${{m.label}}</b> <span class="pill">${{isSpare ? 'SPARE' : (m.effectiveFeed === 'breakout' ? 'SOCA' : 'CEE DIRECTO')}}</span><br>
       <span style="color:#9fb3c8;">Alimentación (Cajetín Soca o Directo):</span>
       <select onchange="setMotorFeed('${{m.id}}', this.value)" ${{isSpare ? 'disabled' : ''}}>
         ${{boOpts}}
@@ -3433,8 +3581,10 @@ window.exportReportCSV = () => {{
     lines.push(`${{grp.userData.name}};Control Motores;${{ac[0].toFixed(2)}};${{ac[1].toFixed(2)}};${{ac[2].toFixed(2)}}`);
   }});
   Object.values(socaBreakouts).forEach((grp) => {{
-    const ac = threeToAc(grp.position);
-    lines.push(`${{grp.userData.name}};Cajetín Soca->CEE16A;${{ac[0].toFixed(2)}};${{ac[1].toFixed(2)}};${{ac[2].toFixed(2)}}`);
+    if (grp.userData.socaCount > 0) {{
+      const ac = threeToAc(grp.position);
+      lines.push(`${{grp.userData.name}};Cajetín Soca->CEE16A (${{grp.userData.anchorLabel}});${{ac[0].toFixed(2)}};${{ac[1].toFixed(2)}};${{ac[2].toFixed(2)}}`);
+    }}
   }});
   Object.entries(cajetinObjects).forEach(([name, grp]) => {{
     const ac = threeToAc(grp.position);
